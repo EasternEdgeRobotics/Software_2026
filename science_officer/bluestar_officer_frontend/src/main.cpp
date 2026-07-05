@@ -1,9 +1,10 @@
 #include "Image.hpp"
 
 #include <glad/glad.h>
-#include <GLFW/glfw3.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include "imgui.h"
-#include "backends/imgui_impl_glfw.h"
+#include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_opengl3.h"
 
 #include <nlohmann/json.hpp>
@@ -321,47 +322,76 @@ std::string photogrammetryScript(const BlueStarConfig& config) {
 }
 
 int main() {
-    //initialize glfw and imgui  
-    if (!glfwInit()) return -1;
+    SDL_SetAppMetadata(
+        "Eastern Edge BlueStar Science Officer GUI",
+        "1.0",
+        app_id);
 
-    // Gnome wont respect the icon or name of apps without an app id
-    #if defined(GLFW_WAYLAND_APP_ID)
-        glfwWindowHintString(GLFW_WAYLAND_APP_ID, app_id);
-    #endif
+    // Optional, but useful on Linux desktops/Wayland/X11.
+    SDL_SetHint(SDL_HINT_APP_ID, app_id);
 
-    #if defined(GLFW_X11_CLASS_NAME)
-        glfwWindowHintString(GLFW_X11_CLASS_NAME, app_id);
-    #endif
-
-    #if defined(GLFW_X11_INSTANCE_NAME)
-        glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "easternedge_bluestar_officer_frontend");
-    #endif 
-
-    #if defined(__APPLE__)
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-    #else
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    #endif
-
-    glfwWindowHint(GLFW_MAXIMIZED, true);
-
-    GLFWwindow* window = glfwCreateWindow(800, 800, "Eastern Edge BlueStar Science Officer GUI", NULL, NULL);
-    if (!window) {
-        glfwTerminate();
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::cerr << "SDL_Init failed: " << SDL_GetError() << std::endl;
         return -1;
     }
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
 
-    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+    #if defined(__APPLE__)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+    #else
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+    #endif
+
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+
+    SDL_Window* window = SDL_CreateWindow(
+        "Eastern Edge BlueStar Science Officer GUI",
+        800,
+        800,
+        SDL_WINDOW_OPENGL |
+            SDL_WINDOW_RESIZABLE |
+            SDL_WINDOW_MAXIMIZED |
+            SDL_WINDOW_HIGH_PIXEL_DENSITY);
+
+    if (!window) {
+        std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << std::endl;
+        SDL_Quit();
+        return -1;
+    }
+
+    SDL_GLContext glContext = SDL_GL_CreateContext(window);
+
+    if (!glContext) {
+        std::cerr << "SDL_GL_CreateContext failed: " << SDL_GetError()
+                << std::endl;
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return -1;
+    }
+
+    if (!SDL_GL_MakeCurrent(window, glContext)) {
+        std::cerr << "SDL_GL_MakeCurrent failed: " << SDL_GetError()
+                << std::endl;
+        SDL_GL_DestroyContext(glContext);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return -1;
+    }
+
+    SDL_GL_SetSwapInterval(1);
+
+    if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
         std::cerr << "Failed to initialize GLAD" << std::endl;
-        glfwDestroyWindow(window);
-        glfwTerminate();
+        SDL_GL_DestroyContext(glContext);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
         return -1;
     }
 
@@ -380,7 +410,7 @@ int main() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     ImGui::StyleColorsDark();
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplSDL3_InitForOpenGL(window, glContext);
 
     #if defined(__APPLE__)
     const char* glslVersion = "#version 410";
@@ -571,11 +601,31 @@ int main() {
     cam4.start();
 
     //render loop
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
+    bool done = false;
+
+    while (!done) {
+        SDL_Event event;
+
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+
+            if (event.type == SDL_EVENT_QUIT) {
+                done = true;
+            }
+
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                event.window.windowID == SDL_GetWindowID(window)) {
+                done = true;
+            }
+        }
+
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
+            SDL_Delay(10);
+            continue;
+        }
 
         ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
         const bool webodmUploadRunning = pollWebodmUpload();
@@ -664,17 +714,18 @@ int main() {
         }
 
         // Keyboard input handling
-        if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) cam1ScreenshotButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) cam2ScreenshotButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) cam3ScreenshotButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS) cam4ScreenshotButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS) camIncrementSectionPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_1) == GLFW_PRESS) cam1ScreenshotCropButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_2) == GLFW_PRESS) cam2ScreenshotCropButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_3) == GLFW_PRESS) cam3ScreenshotCropButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_4) == GLFW_PRESS) cam4ScreenshotCropButtonPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS) camIncrementSectionPressed = true;
-        if (glfwGetKey(window, GLFW_KEY_U) == GLFW_PRESS) camWebODMUploadPressed = true;
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+
+        if (keys[SDL_SCANCODE_A]) cam1ScreenshotButtonPressed = true;
+        if (keys[SDL_SCANCODE_S]) cam2ScreenshotButtonPressed = true;
+        if (keys[SDL_SCANCODE_D]) cam3ScreenshotButtonPressed = true;
+        if (keys[SDL_SCANCODE_F]) cam4ScreenshotButtonPressed = true;
+        if (keys[SDL_SCANCODE_1]) cam1ScreenshotCropButtonPressed = true;
+        if (keys[SDL_SCANCODE_2]) cam2ScreenshotCropButtonPressed = true;
+        if (keys[SDL_SCANCODE_3]) cam3ScreenshotCropButtonPressed = true;
+        if (keys[SDL_SCANCODE_4]) cam4ScreenshotCropButtonPressed = true;
+        if (keys[SDL_SCANCODE_T]) camIncrementSectionPressed = true;
+        if (keys[SDL_SCANCODE_U]) camWebODMUploadPressed = true;
         
         // We only want this input to be registered once per button hit 
         // rather than toggling every frame as long as button is pressed
@@ -1082,16 +1133,21 @@ int main() {
             ImGui::End();
         }
 
+        int drawableWidth = 0;
+        int drawableHeight = 0;
+        SDL_GetWindowSizeInPixels(window, &drawableWidth, &drawableHeight);
+
+        glViewport(0, 0, drawableWidth, drawableHeight);
         glClear(GL_COLOR_BUFFER_BIT);
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
-        glfwSwapBuffers(window);
+        SDL_GL_SwapWindow(window);
     }
 
     ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
 
     cam1.stop();
@@ -1099,7 +1155,9 @@ int main() {
     cam3.stop();
     cam4.stop();
 
-    glfwTerminate();
-
+    SDL_GL_DestroyContext(glContext);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    
     return 0;
 }

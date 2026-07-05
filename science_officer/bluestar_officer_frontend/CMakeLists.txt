@@ -78,7 +78,18 @@ endif()
 
 message(STATUS "BlueStar camera backend: ${BLUESTAR_CAMERA_BACKEND}")
 
-add_subdirectory(include/glfw)
+add_subdirectory(include/sdl EXCLUDE_FROM_ALL)
+
+if(TARGET SDL3::SDL3)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3)
+elseif(TARGET SDL3::SDL3-shared)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3-shared)
+elseif(TARGET SDL3::SDL3-static)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3-static)
+else()
+  message(FATAL_ERROR "SDL3 submodule was added, but no usable SDL3 target exists.")
+endif()
+
 add_subdirectory(include/json)
 add_subdirectory(include/glad)
 
@@ -89,7 +100,7 @@ set(
   include/imgui/imgui_widgets.cpp
   include/imgui/imgui_tables.cpp
   include/imgui/imgui_demo.cpp
-  include/imgui/backends/imgui_impl_glfw.cpp
+  include/imgui/backends/imgui_impl_sdl3.cpp
   include/imgui/backends/imgui_impl_opengl3.cpp
 )
 
@@ -105,7 +116,6 @@ target_include_directories(
   bluestar_officer_frontend
   PRIVATE
     ${OPENGL_INCLUDE_DIRS}
-    include/glfw/include
     include/imgui
     include/imgui/backends
     include/bluestar_officer_frontend
@@ -131,7 +141,7 @@ target_link_libraries(
   bluestar_officer_frontend
   PRIVATE
     ${OPENGL_LIBRARIES}
-    glfw
+    ${BLUESTAR_SDL3_TARGET}
     glad
     nlohmann_json::nlohmann_json
     PkgConfig::GST
