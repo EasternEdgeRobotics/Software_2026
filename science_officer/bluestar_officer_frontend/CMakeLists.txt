@@ -28,9 +28,7 @@ pkg_check_modules(
   libtiff-4
 )
 
-set(
-  BLUESTAR_CAMERA_BACKEND
-  "webrtcbin"
+set(BLUESTAR_CAMERA_BACKEND"webrtcbin"
   CACHE STRING "Camera backend: whepclientsrc or webrtcbin"
 )
 

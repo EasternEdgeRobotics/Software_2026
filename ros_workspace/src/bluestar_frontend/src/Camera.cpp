@@ -6,7 +6,7 @@
 #include <tiffio.h>
 
 #include <gst/gst.h>
-#include <GLFW/glfw3.h>
+#include <SDL3/SDL.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -226,8 +226,9 @@ void releaseSharedGl() {
 
     --gGlUsers;
     if (gGlUsers == 0) {
-        if (glfwGetCurrentContext()) {
+        if (SDL_GL_GetCurrentContext()) {
             gQuad.destroy();
+
             if (gNv12Shader) {
                 glDeleteProgram(gNv12Shader);
                 gNv12Shader = 0;
@@ -855,7 +856,7 @@ Camera::~Camera() {
 
     drainScreenshotWrites(true);
 
-    if (glfwGetCurrentContext()) {
+    if (SDL_GL_GetCurrentContext()) {
         destroyGlResources();
     }
 }

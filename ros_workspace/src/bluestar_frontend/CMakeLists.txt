@@ -73,14 +73,24 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
-add_subdirectory(include/glfw)
+add_subdirectory(include/sdl EXCLUDE_FROM_ALL)
+
+if(TARGET SDL3::SDL3)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3)
+elseif(TARGET SDL3::SDL3-shared)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3-shared)
+elseif(TARGET SDL3::SDL3-static)
+  set(BLUESTAR_SDL3_TARGET SDL3::SDL3-static)
+else()
+  message(FATAL_ERROR "SDL3 submodule was added, but no usable SDL3 target exists.")
+endif()
+
 add_subdirectory(include/json)
 add_subdirectory(include/glad)
 
 include_directories(
   ${eer_interfaces_INCLUDE_DIRS}
   ${OPENGL_INCLUDE_DIRS}
-  include/glfw/include
   include/imgui
   include/imgui/backends
   include/bluestar_frontend
@@ -94,7 +104,7 @@ set(IMGUI_SOURCES
   include/imgui/imgui_widgets.cpp
   include/imgui/imgui_tables.cpp
   include/imgui/imgui_demo.cpp
-  include/imgui/backends/imgui_impl_glfw.cpp
+  include/imgui/backends/imgui_impl_sdl3.cpp
   include/imgui/backends/imgui_impl_opengl3.cpp
 )
 
@@ -115,7 +125,7 @@ target_compile_definitions(
 target_link_libraries(
   bluestar_frontend
   ${OPENGL_LIBRARIES}
-  glfw
+  ${BLUESTAR_SDL3_TARGET}
   glad
   nlohmann_json::nlohmann_json
   rclcpp::rclcpp

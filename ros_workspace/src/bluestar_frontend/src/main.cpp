@@ -1,9 +1,10 @@
 #include "Image.hpp"
 
 #include <glad/glad.h>
-#include <GLFW/glfw3.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include "imgui.h"
-#include "backends/imgui_impl_glfw.h"
+#include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_opengl3.h"
 
 #include <nlohmann/json.hpp>
@@ -314,20 +315,112 @@ bool loadUserConfigByName(
     return false;
 }
 
+struct ControllerState {
+    SDL_Joystick* joystick = nullptr;
+    SDL_JoystickID instanceId = 0;
+};
+
+bool hasController(const ControllerState& controller) {
+    return controller.joystick && SDL_JoystickConnected(controller.joystick);
+}
+
+void closeController(ControllerState& controller) {
+    if (controller.joystick) {
+        SDL_CloseJoystick(controller.joystick);
+        controller.joystick = nullptr;
+    }
+
+    controller.instanceId = 0;
+}
+
+std::string joystickGuidToString(SDL_Joystick* joystick) {
+    if (!joystick) {
+        return "";
+    }
+
+    char guidString[33] = {};
+    SDL_GUIDToString(
+        SDL_GetJoystickGUID(joystick),
+        guidString,
+        sizeof(guidString));
+
+    return guidString;
+}
+
+float getJoystickAxisNormalized(SDL_Joystick* joystick, int axisIndex) {
+    const Sint16 rawAxisValue = SDL_GetJoystickAxis(joystick, axisIndex);
+
+    if (rawAxisValue < 0) {
+        return static_cast<float>(rawAxisValue) / 32768.0f;
+    }
+
+    return static_cast<float>(rawAxisValue) / 32767.0f;
+}
+
+void ensureUserConfigActionSizes(
+    UserConfig& config,
+    int buttonCount,
+    int axisCount)
+{
+    if (buttonCount > 0 &&
+        config.buttonActions.size() < static_cast<size_t>(buttonCount)) {
+        config.buttonActions.resize(buttonCount, ButtonAction::NONE);
+    }
+
+    if (axisCount > 0 &&
+        config.axisActions.size() < static_cast<size_t>(axisCount)) {
+        config.axisActions.resize(axisCount, AxisAction::NONE);
+    }
+}
+
+void openFirstController(ControllerState& controller) {
+    if (hasController(controller)) {
+        return;
+    }
+
+    closeController(controller);
+
+    int joystickCount = 0;
+    SDL_JoystickID* joysticks = SDL_GetJoysticks(&joystickCount);
+
+    if (!joysticks) {
+        return;
+    }
+
+    if (joystickCount > 0) {
+        controller.joystick = SDL_OpenJoystick(joysticks[0]);
+
+        if (controller.joystick) {
+            controller.instanceId = SDL_GetJoystickID(controller.joystick);
+
+            std::cout << "Opened controller: "
+                      << SDL_GetJoystickName(controller.joystick)
+                      << std::endl;
+        } else {
+            std::cerr << "Failed to open controller: "
+                      << SDL_GetError()
+                      << std::endl;
+        }
+    }
+
+    SDL_free(joysticks);
+}
+
 bool validateUserConfig(
     const UserConfig& config,
-    std::string& error
-) {
-    if (!glfwJoystickPresent(GLFW_JOYSTICK_1)) {
-        error = "No controller connected as GLFW_JOYSTICK_1";
+    SDL_Joystick* joystick,
+    std::string& error)
+{
+    if (!joystick || !SDL_JoystickConnected(joystick)) {
+        error = "No controller connected";
         return false;
     }
 
-    const char* joystickName = glfwGetJoystickName(GLFW_JOYSTICK_1);
-    const char* joystickGuid = glfwGetJoystickGUID(GLFW_JOYSTICK_1);
+    const char* joystickName = SDL_GetJoystickName(joystick);
+    const std::string joystickGuid = joystickGuidToString(joystick);
 
     if (!config.controllerGuid.empty()) {
-        if (!joystickGuid || config.controllerGuid != joystickGuid) {
+        if (config.controllerGuid != joystickGuid) {
             error = "Controller GUID does not match config";
             return false;
         }
@@ -341,19 +434,16 @@ bool validateUserConfig(
         return false;
     }
 
-    int buttonCount = 0;
-    int axisCount = 0;
-
-    glfwGetJoystickButtons(GLFW_JOYSTICK_1, &buttonCount);
-    glfwGetJoystickAxes(GLFW_JOYSTICK_1, &axisCount);
+    const int buttonCount = SDL_GetNumJoystickButtons(joystick);
+    const int axisCount = SDL_GetNumJoystickAxes(joystick);
 
     if (config.buttonActions.size() > static_cast<size_t>(buttonCount)) {
-        error = "Config expects more buttons than GLFW_JOYSTICK_1 has";
+        error = "Config expects more buttons than the controller has";
         return false;
     }
 
     if (config.axisActions.size() > static_cast<size_t>(axisCount)) {
-        error = "Config expects more axes than GLFW_JOYSTICK_1 has";
+        error = "Config expects more axes than the controller has";
         return false;
     }
 
@@ -361,44 +451,88 @@ bool validateUserConfig(
     return true;
 }
 
-
 int main(int argc, char **argv) {
-    //initialize glfw, imgui, and rclcpp (ros)    
-    if (!glfwInit()) return -1;
+    SDL_SetAppMetadata(
+        "Eastern Edge BlueStar GUI",
+        "1.0",
+        app_id);
 
-    // Gnome wont respect the icon or name of apps without an app id
-    #if defined(GLFW_WAYLAND_APP_ID)
-        glfwWindowHintString(GLFW_WAYLAND_APP_ID, app_id);
+    // Optional, but useful on Linux desktops/Wayland/X11.
+    SDL_SetHint(SDL_HINT_APP_ID, app_id);
+
+    // Steam Controller 2026 exprimentation
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+
+
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
+        std::cerr << "SDL_Init failed: " << SDL_GetError() << std::endl;
+        return -1;
+    }
+
+    ControllerState controller;
+    openFirstController(controller);
+
+    #if defined(__APPLE__)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+    #else
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
     #endif
 
-    #if defined(GLFW_X11_CLASS_NAME)
-        glfwWindowHintString(GLFW_X11_CLASS_NAME, app_id);
-    #endif
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
-    #if defined(GLFW_X11_INSTANCE_NAME)
-        glfwWindowHintString(GLFW_X11_INSTANCE_NAME, "easternedge_bluestar_frontend");
-    #endif 
+    SDL_Window* window = SDL_CreateWindow(
+        "Eastern Edge BlueStar Science Officer GUI",
+        800,
+        800,
+        SDL_WINDOW_OPENGL |
+            SDL_WINDOW_RESIZABLE |
+            SDL_WINDOW_MAXIMIZED |
+            SDL_WINDOW_HIGH_PIXEL_DENSITY);
 
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-    glfwWindowHint(GLFW_MAXIMIZED, true);
-    GLFWwindow* window = glfwCreateWindow(800, 800, "Eastern Edge BlueStar GUI", NULL, NULL);
     if (!window) {
-        glfwTerminate();
+        std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << std::endl;
+        SDL_Quit();
         return -1;
     }
-    glfwMakeContextCurrent(window);
-    glfwSwapInterval(1);
 
-    #ifndef __APPLE__
-    if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
-        std::cerr << "Failed to initialize GLAD" << std::endl;
-        glfwDestroyWindow(window);
-        glfwTerminate();
+    SDL_GLContext glContext = SDL_GL_CreateContext(window);
+
+    if (!glContext) {
+        std::cerr << "SDL_GL_CreateContext failed: " << SDL_GetError()
+                << std::endl;
+        SDL_DestroyWindow(window);
+        SDL_Quit();
         return -1;
     }
-    #endif
+
+    if (!SDL_GL_MakeCurrent(window, glContext)) {
+        std::cerr << "SDL_GL_MakeCurrent failed: " << SDL_GetError()
+                << std::endl;
+        SDL_GL_DestroyContext(glContext);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return -1;
+    }
+
+    SDL_GL_SetSwapInterval(1);
+
+    if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
+        std::cerr << "Failed to initialize GLAD" << std::endl;
+        SDL_GL_DestroyContext(glContext);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return -1;
+    }
 
     // OpenGL info
     const GLubyte* version = glGetString(GL_VERSION);
@@ -415,7 +549,7 @@ int main(int argc, char **argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     ImGui::StyleColorsDark();
-    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplSDL3_InitForOpenGL(window, glContext);
     ImGui_ImplOpenGL3_Init("#version 330");
     rclcpp::init(argc, argv);
 
@@ -453,6 +587,7 @@ int main(int argc, char **argv) {
 
             if (validateUserConfig(
                     cliUserConfig,
+                    controller.joystick,
                     validationError
                 )) {
                 user_config = cliUserConfig;
@@ -618,11 +753,48 @@ int main(int argc, char **argv) {
     // int dc_motor_2 = 0;
 
     //render loop
-    while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
+    bool done = false;
+
+    while (!done) {
+        SDL_Event event;
+
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+
+            if (event.type == SDL_EVENT_QUIT) {
+                done = true;
+            }
+
+            if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                event.window.windowID == SDL_GetWindowID(window)) {
+                done = true;
+            }
+
+            if (event.type == SDL_EVENT_JOYSTICK_ADDED) {
+                if (!hasController(controller)) {
+                    openFirstController(controller);
+                }
+            }
+
+            if (event.type == SDL_EVENT_JOYSTICK_REMOVED) {
+                if (event.jdevice.which == controller.instanceId) {
+                    std::cout << "Controller disconnected" << std::endl;
+                    closeController(controller);
+                }
+            }
+        }
+
+        if (controller.joystick && !SDL_JoystickConnected(controller.joystick)) {
+            closeController(controller);
+        }
+
+        if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
+            SDL_Delay(10);
+            continue;
+        }
 
         ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
         int surge = 0;
@@ -752,67 +924,80 @@ int main(int argc, char **argv) {
         }
 
         //control loop
-        if (glfwJoystickPresent(GLFW_JOYSTICK_1) || keyboard_mode)
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        
+        if (hasController(controller) || keyboard_mode)
         {
             if (keyboard_mode) {
                 // Keyboard input handling
-                if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) surge += 100;
-                if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) surge -= 100;
-                if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) sway -= 100;
-                if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) sway += 100;
-                if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) yaw -= 100;
-                if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) yaw += 100;
-                if (glfwGetKey(window, GLFW_KEY_T) == GLFW_PRESS) roll += 100;
-                if (glfwGetKey(window, GLFW_KEY_G) == GLFW_PRESS) roll -= 100;
-                if (glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS) heave += 100;
-                if (glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS) heave -= 100;
-                if (glfwGetKey(window, GLFW_KEY_Z) == GLFW_PRESS) LED_1_brighten_pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS) LED_1_dim_pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_J) == GLFW_PRESS) LED_2_brighten_pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_K) == GLFW_PRESS) LED_2_dim_pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) Servo_1_CW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) Servo_1_CCW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_PAGE_UP) == GLFW_PRESS) Servo_2_CW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_PAGE_DOWN) == GLFW_PRESS) Servo_2_CCW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) Servo_3_CW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) Servo_3_CCW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_HOME) == GLFW_PRESS) Servo_4_CW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_END) == GLFW_PRESS) Servo_4_CCW_Pressed = true;
-                if (glfwGetKey(window, GLFW_KEY_I) == GLFW_PRESS) flipCam1VerticallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_O) == GLFW_PRESS) flipCam2VerticallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS) flipCam3VerticallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS) flipCam4VerticallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_B) == GLFW_PRESS) flipCam1HorizontallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_N) == GLFW_PRESS) flipCam2HorizontallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_M) == GLFW_PRESS) flipCam3HorizontallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_COMMA) == GLFW_PRESS) flipCam4HorizontallyButtonPressed = true;
-                if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) invert_controls_toggle = true;
-                if (glfwGetKey(window, GLFW_KEY_5) == GLFW_PRESS) {
+                if (keys[SDL_SCANCODE_W]) surge += 100;
+                if (keys[SDL_SCANCODE_S]) surge -= 100;
+                if (keys[SDL_SCANCODE_A]) sway -= 100;
+                if (keys[SDL_SCANCODE_D]) sway += 100;
+                if (keys[SDL_SCANCODE_Q]) yaw -= 100;
+                if (keys[SDL_SCANCODE_E]) yaw += 100;
+                if (keys[SDL_SCANCODE_R]) roll += 100;
+                if (keys[SDL_SCANCODE_G]) roll -= 100;
+                if (keys[SDL_SCANCODE_R]) heave += 100;
+                if (keys[SDL_SCANCODE_F]) heave -= 100;
+                if (keys[SDL_SCANCODE_Z]) LED_1_brighten_pressed = true;
+                if (keys[SDL_SCANCODE_X]) LED_1_dim_pressed = true;
+                if (keys[SDL_SCANCODE_J]) LED_2_brighten_pressed = true;
+                if (keys[SDL_SCANCODE_K]) LED_2_dim_pressed = true;
+                if (keys[SDL_SCANCODE_RIGHT]) Servo_1_CW_Pressed = true;
+                if (keys[SDL_SCANCODE_LEFT]) Servo_1_CCW_Pressed = true;
+                if (keys[SDL_SCANCODE_PAGEUP]) Servo_2_CW_Pressed = true;
+                if (keys[SDL_SCANCODE_PAGEDOWN]) Servo_2_CCW_Pressed = true;
+                if (keys[SDL_SCANCODE_UP])  Servo_3_CW_Pressed = true;
+                if (keys[SDL_SCANCODE_DOWN]) Servo_3_CCW_Pressed = true;
+                if (keys[SDL_SCANCODE_HOME]) Servo_4_CW_Pressed = true;
+                if (keys[SDL_SCANCODE_END]) Servo_4_CCW_Pressed = true;
+                if (keys[SDL_SCANCODE_I]) flipCam1VerticallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_O]) flipCam2VerticallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_P]) flipCam3VerticallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_LEFTBRACKET]) flipCam4VerticallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_B]) flipCam1HorizontallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_N]) flipCam2HorizontallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_M]) flipCam3HorizontallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_COMMA]) flipCam4HorizontallyButtonPressed = true;
+                if (keys[SDL_SCANCODE_SPACE]) invert_controls_toggle = true;
+                if (keys[SDL_SCANCODE_5]) {
                     Servo1Angle = bluestar_config.servo_1_preset_angles[0]; 
                     Servo2Angle = bluestar_config.servo_2_preset_angles[0];
                 }
-                if (glfwGetKey(window, GLFW_KEY_6) == GLFW_PRESS) {
+                if (keys[SDL_SCANCODE_6]) {
                     Servo1Angle = bluestar_config.servo_1_preset_angles[1]; 
                     Servo2Angle = bluestar_config.servo_2_preset_angles[1];
                 }
-                if (glfwGetKey(window, GLFW_KEY_7) == GLFW_PRESS) {
+                if (keys[SDL_SCANCODE_7]) {
                     Servo1Angle = bluestar_config.servo_1_preset_angles[2]; 
                     Servo2Angle = bluestar_config.servo_2_preset_angles[2];
                 }
-                if (glfwGetKey(window, GLFW_KEY_F1) == GLFW_PRESS) dc_motor_1 = 127;
-                if (glfwGetKey(window, GLFW_KEY_F2) == GLFW_PRESS) dc_motor_1 = 255;
-                if (glfwGetKey(window, GLFW_KEY_F3) == GLFW_PRESS) dc_motor_2 = 127;
-                if (glfwGetKey(window, GLFW_KEY_F4) == GLFW_PRESS) dc_motor_2 = 255;
+                if (keys[SDL_SCANCODE_F1]) dc_motor_1 = 127;
+                if (keys[SDL_SCANCODE_F2]) dc_motor_1 = 255;
+                if (keys[SDL_SCANCODE_F3]) dc_motor_2 = 127;
+                if (keys[SDL_SCANCODE_F4]) dc_motor_2 = 255;
             }
-            if (glfwJoystickPresent(GLFW_JOYSTICK_1)) {
-                int buttonCount, axisCount;
-                const unsigned char* buttons = glfwGetJoystickButtons(GLFW_JOYSTICK_1, &buttonCount);
-                const float* axes = glfwGetJoystickAxes(GLFW_JOYSTICK_1, &axisCount);
-                if (buttonCount > 0 && user_config.buttonActions.empty()) user_config.buttonActions = vector<ButtonAction>(buttonCount, ButtonAction::NONE);
-                if (axisCount > 0 && user_config.axisActions.empty()) user_config.axisActions = vector<AxisAction>(axisCount, AxisAction::NONE);
+
+            if (hasController(controller)) {
+                const int buttonCount =
+                    SDL_GetNumJoystickButtons(controller.joystick);
+
+                const int axisCount =
+                    SDL_GetNumJoystickAxes(controller.joystick);
+
+                ensureUserConfigActionSizes(user_config, buttonCount, axisCount);
+
                 for (int i = 0; i < buttonCount; i++) {
-                    if (!buttons[i]) continue;
-                    switch (user_config.buttonActions[i]) { 
+                    if (i >= static_cast<int>(user_config.buttonActions.size())) {
+                        continue;
+                    }
+
+                    if (!SDL_GetJoystickButton(controller.joystick, i)) {
+                        continue;
+                    }
+
+                    switch (user_config.buttonActions[i]) {
                         case ButtonAction::SURGE_BACKWARD:
                             surge -= 100;
                             break;
@@ -892,7 +1077,6 @@ int main(int argc, char **argv) {
                             dc_motor_2 = 255;
                             break;
                         case ButtonAction::CONFIGURATION_MODE:
-                            // Can either be set by user input for through the GUI
                             configuration_mode = !configuration_mode;
                             break;
                         case ButtonAction::FLIP_CAMERA_1_VERTICALLY:
@@ -919,7 +1103,6 @@ int main(int argc, char **argv) {
                         case ButtonAction::FLIP_CAMERA_4_HORIZONTALLY:
                             flipCam4HorizontallyButtonPressed = true;
                             break;
-
                         case ButtonAction::CAMERA_1_SCREENSHOT:
                             cam1ScreenshotButtonPressed = true;
                             break;
@@ -932,10 +1115,9 @@ int main(int argc, char **argv) {
                         case ButtonAction::CAMERA_4_SCREENSHOT:
                             cam4ScreenshotButtonPressed = true;
                             break;
-
                         case ButtonAction::FAST_MODE:
                             fast_mode_toggle = true;
-                            break;  
+                            break;
                         case ButtonAction::USE_SERVO_ANGLE_PRESET_1:
                             Servo1Angle = bluestar_config.servo_1_preset_angles[0];
                             Servo2Angle = bluestar_config.servo_2_preset_angles[0];
@@ -955,26 +1137,34 @@ int main(int argc, char **argv) {
                             break;
                     }
                 }
-                
 
+                for (int i = 0; i < axisCount; i++) {
+                    if (i >= static_cast<int>(user_config.axisActions.size())) {
+                        continue;
+                    }
 
-                for (size_t i = 0; i < user_config.axisActions.size(); i++) {
-                    if (std::abs(axes[i]) <= user_config.deadzone) continue;
+                    const float axisValue =
+                        getJoystickAxisNormalized(controller.joystick, i);
+
+                    if (std::abs(axisValue) <= user_config.deadzone) {
+                        continue;
+                    }
+
                     switch (user_config.axisActions[i]) {
                         case AxisAction::SURGE:
-                            if (surge == 0) surge = -(int)(axes[i]*100);
+                            if (surge == 0) surge = -static_cast<int>(axisValue * 100);
                             break;
                         case AxisAction::SWAY:
-                            if (sway == 0) sway = -(int)(axes[i]*100);
+                            if (sway == 0) sway = -static_cast<int>(axisValue * 100);
                             break;
                         case AxisAction::YAW:
-                            if (yaw == 0) yaw = -(int)(axes[i]*100);
+                            if (yaw == 0) yaw = -static_cast<int>(axisValue * 100);
                             break;
                         case AxisAction::ROLL:
-                            if (roll == 0) roll = -(int)(axes[i]*100);
+                            if (roll == 0) roll = -static_cast<int>(axisValue * 100);
                             break;
                         case AxisAction::HEAVE:
-                            if (heave == 0) heave = -(int)(axes[i]*100);
+                            if (heave == 0) heave = -static_cast<int>(axisValue * 100);
                             break;
                         default:
                             break;
@@ -1002,18 +1192,18 @@ int main(int argc, char **argv) {
             ImGui::Text("V (Toggle) - Fast mode");
             ImGui::Text("Escape - Reset ESCs");
 
-            if (glfwGetKey(window, GLFW_KEY_1) == GLFW_PRESS) thrusterMacro1_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_2) == GLFW_PRESS) thrusterMacro2_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_3) == GLFW_PRESS) thrusterMacro3_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_4) == GLFW_PRESS) thrusterMacro4_Pressed = true;
+            if (keys[SDL_SCANCODE_1]) thrusterMacro1_Pressed = true;
+            if (keys[SDL_SCANCODE_2]) thrusterMacro2_Pressed = true;
+            if (keys[SDL_SCANCODE_3]) thrusterMacro3_Pressed = true;
+            if (keys[SDL_SCANCODE_4]) thrusterMacro4_Pressed = true;
 
-            if (glfwGetKey(window, GLFW_KEY_KP_1) == GLFW_PRESS) thrusterMacro1_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_KP_2) == GLFW_PRESS) thrusterMacro2_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_KP_3) == GLFW_PRESS) thrusterMacro3_Pressed = true;
-            if (glfwGetKey(window, GLFW_KEY_KP_0) == GLFW_PRESS) thrusterMacro4_Pressed = true;
+            if (keys[SDL_SCANCODE_KP_1]) thrusterMacro1_Pressed = true;
+            if (keys[SDL_SCANCODE_KP_2]) thrusterMacro2_Pressed = true;
+            if (keys[SDL_SCANCODE_KP_3]) thrusterMacro3_Pressed = true;
+            if (keys[SDL_SCANCODE_KP_4]) thrusterMacro4_Pressed = true;
 
-            if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) power.power = 0;
-            if (glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS) fast_mode_toggle = true;
+            if (keys[SDL_SCANCODE_ESCAPE]) power.power = 0;
+            if (keys[SDL_SCANCODE_V]) fast_mode_toggle = true;
 
             ImGui::SeparatorText("Fast Mode Adjustment");
             ImGui::SliderInt("Fast Mode Power", &fast_mode_settings.power, 0, 100);
@@ -1386,7 +1576,7 @@ int main(int argc, char **argv) {
                     ImGui::EndTabItem();
                 }
                 if (ImGui::BeginTabItem("BlueStar Config")){
-                    if (!(keyboard_mode || glfwJoystickPresent(GLFW_JOYSTICK_1)))
+                    if (!(keyboard_mode || hasController(controller)))
                     {
                         ImGui::Text("Connect controller or enable keyboard mode to configure BlueStar");
                     }
@@ -1593,33 +1783,58 @@ int main(int argc, char **argv) {
                         ImGui::Text("M - Flip Camera 3 Horizontally");
                         ImGui::Text(", - Flip Camera 4 Horizontally");
                     }
-                    if (glfwJoystickPresent(GLFW_JOYSTICK_1)) {
-                        int buttonCount, axisCount;
-                        const unsigned char* buttons = glfwGetJoystickButtons(GLFW_JOYSTICK_1, &buttonCount);
-                        const float* axes = glfwGetJoystickAxes(GLFW_JOYSTICK_1, &axisCount);
-                        ImGui::Text("Connected Controller: %s", glfwGetJoystickName(GLFW_JOYSTICK_1));
+
+                    if (hasController(controller)) {
+                        const int buttonCount = SDL_GetNumJoystickButtons(controller.joystick);
+                        const int axisCount = SDL_GetNumJoystickAxes(controller.joystick);
+                        const char* joystickName = SDL_GetJoystickName(controller.joystick);
+
+                        ensureUserConfigActionSizes(user_config, buttonCount, axisCount);
+                        
+                        ImGui::Text("Connected Controller: %s", joystickName ? joystickName : "Unknown");
+                        ImGui::Text("Controller GUID: %s", joystickGuidToString(controller.joystick).c_str());
+
                         ImGui::Text("Axis Deadzone");
                         ImGui::SameLine();
                         ImGui::SliderFloat("##deadzone", &user_config.deadzone, 0.f, 1.f);
-                        ImGui::SeparatorText("Buttons");
-                        for (int i = 0; i < buttonCount; i++) {
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, !buttons[i], 1, 1));
-                            ImGui::Text("%s", (std::string("Button ") + std::to_string(i)).c_str());
-                            ImGui::PopStyleColor();
-                            ImGui::SameLine(); 
-                            if (ImGui::Combo((std::string("##button") + std::to_string(i)).c_str(), reinterpret_cast<int*>(&user_config.buttonActions[i]), buttonActionLabels, static_cast<int>(ButtonAction::SIZE))) {
 
-                            }
-                        }
-                        ImGui::SeparatorText("Axes");
-                        for (int i = 0; i < axisCount; i++) {
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1-abs(axes[i]), 1, 1));
-                            ImGui::Text("%s", (std::string("Axis ") + std::to_string(i)).c_str());
+                        ImGui::SeparatorText("Buttons");
+
+                        for (int i = 0; i < buttonCount; i++) {
+                            const bool pressed = SDL_GetJoystickButton(controller.joystick, i);
+
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, pressed ? 0.0f : 1.0f, 1.0f, 1.0f));
+
+                            ImGui::Text("Button %d", i);
                             ImGui::PopStyleColor();
+
                             ImGui::SameLine();
-                            if (ImGui::Combo((std::string("##axis") + std::to_string(i)).c_str(), reinterpret_cast<int*>(&user_config.axisActions[i]), axisActionLabels, static_cast<int>(AxisAction::SIZE))) {
-                                
-                            }
+
+                            ImGui::Combo(
+                                (std::string("##button") + std::to_string(i)).c_str(),
+                                reinterpret_cast<int*>(&user_config.buttonActions[i]),
+                                buttonActionLabels,
+                                static_cast<int>(ButtonAction::SIZE));
+                        }
+
+                        ImGui::SeparatorText("Axes");
+
+                        for (int i = 0; i < axisCount; i++) {
+                            const float axisValue =
+                                getJoystickAxisNormalized(controller.joystick, i);
+
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f - std::abs(axisValue), 1.0f, 1.0f));
+
+                            ImGui::Text("Axis %d: %.3f", i, axisValue);
+                            ImGui::PopStyleColor();
+
+                            ImGui::SameLine();
+
+                            ImGui::Combo(
+                                (std::string("##axis") + std::to_string(i)).c_str(),
+                                reinterpret_cast<int*>(&user_config.axisActions[i]),
+                                axisActionLabels,
+                                static_cast<int>(AxisAction::SIZE));
                         }
                     } else {
                         ImGui::Text("No Controller Connected.");
@@ -1653,17 +1868,17 @@ int main(int argc, char **argv) {
                         ImGui::EndTable();
                     }
 
-                    if (!glfwJoystickPresent(GLFW_JOYSTICK_1)) {
+                    if (!hasController(controller)) {
                         ImGui::Text("Controller must be connected");
                     } else if (ImGui::Button("Save")) {
                         json configJson;
                         configJson["name"] = user_config.name;
 
-                        const char* controllerName = glfwGetJoystickName(GLFW_JOYSTICK_1);
-                        const char* controllerGuid = glfwGetJoystickGUID(GLFW_JOYSTICK_1);
+                        const char* controllerName = SDL_GetJoystickName(controller.joystick);
+                        const std::string controllerGuid = joystickGuidToString(controller.joystick);
 
                         configJson["controller1"] = controllerName ? controllerName : "";
-                        configJson["controller1_guid"] = controllerGuid ? controllerGuid : "";
+                        configJson["controller1_guid"] = controllerGuid;
                         
                         configJson["show_co_pilot_window"] = user_config.show_co_pilot_window;
                         configJson["show_camera_window"] = user_config.show_camera_window;
@@ -1745,16 +1960,21 @@ int main(int argc, char **argv) {
             Servo1Angle, Servo2Angle, Servo3Angle, Servo4Angle,
             configuration_mode, configuration_mode_thruster_number);
 
+        int drawableWidth = 0;
+        int drawableHeight = 0;
+        SDL_GetWindowSizeInPixels(window, &drawableWidth, &drawableHeight);
+
+        glViewport(0, 0, drawableWidth, drawableHeight);
         glClear(GL_COLOR_BUFFER_BIT);
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
-        glfwSwapBuffers(window);
+        SDL_GL_SwapWindow(window);
     }
 
     ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
 
     cam1.stop();
@@ -1762,9 +1982,12 @@ int main(int argc, char **argv) {
     cam3.stop();
     cam4.stop();
 
-    glfwTerminate();
+    closeController(controller);
 
-    rclcpp::shutdown();
+    SDL_GL_DestroyContext(glContext);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    
     return 0;
 }
 
