@@ -15,7 +15,7 @@ enum class ButtonAction { NONE, SURGE_FORWARD, SURGE_BACKWARD, SWAY_LEFT, SWAY_R
     FLIP_CAMERA_1_HORIZONTALLY, FLIP_CAMERA_2_HORIZONTALLY, FLIP_CAMERA_3_HORIZONTALLY, FLIP_CAMERA_4_HORIZONTALLY, 
     CAMERA_1_SCREENSHOT, CAMERA_2_SCREENSHOT, CAMERA_3_SCREENSHOT, CAMERA_4_SCREENSHOT,
     USE_SERVO_ANGLE_PRESET_1, USE_SERVO_ANGLE_PRESET_2, USE_SERVO_ANGLE_PRESET_3, 
-    ROLL_CW, ROLL_CCW, CONFIGURATION_MODE, FAST_MODE, INVERT_CONTROLS, SIZE};
+    ROLL_CW, ROLL_CCW, CONFIGURATION_MODE, FAST_MODE_TOGGLE, FAST_MODE_HOLD, INVERT_CONTROLS, SIZE};
 const char* buttonActionLabels[] = { "None", "Surge Forward", "Surge Backward", "Sway Left", "Sway Right", "Yaw Left", "Yaw Right", "Heave Up", "Heave Down", 
     "DC Motor 1 CW", "DC Motor 1 CCW", "DC Motor 2 CW", "DC Motor 2 CCW", "Brighten LED 1", "Dim LED 1", "Brighten LED 2", "Dim LED 2", 
     "Servo 1 CW", "Servo 1 CCW", "Servo 2 CW", "Servo 2 CCW", "Servo 3 CW", "Servo 3 CCW", "Servo 4 CW", "Servo 4 CCW", 
@@ -23,7 +23,7 @@ const char* buttonActionLabels[] = { "None", "Surge Forward", "Surge Backward", 
     "Flip Camera 1 Horizontally", "Flip Camera 2 Horizontally", "Flip Camera 3 Horizontally", "Flip Camera 4 Horizontally", 
     "Camera 1 Screenshot", "Camera 2 Screenshot", "Camera 3 Screenshot", "Camera 4 Screenshot",
     "Use Servo Angle Preset 1", "Use Servo Angle Preset 2", "Use Servo Angle Preset 3", 
-    "Roll CW", "Roll CCW", "Configuration Mode", "Fast Mode", "Invert Controls"};
+    "Roll CW", "Roll CCW", "Configuration Mode", "Toggle Fast Mode", "Hold Fast Mode", "Invert Controls"};
 const char* buttonActionCodes[] = { "none", "surge_forward", "surge_backward", "sway_left", "sway_right", "yaw_left", "yaw_right", "heave_up", "heave_down", 
     "dc_motor_1_cw", "dc_motor_1_ccw", "dc_motor_2_cw", "dc_motor_2_ccw", "brighten_led_1", "dim_led_1", "brighten_led_2", "dim_led_2",
     "servo_1_cw", "servo_1_ccw", "servo_2_cw", "servo_2_ccw", "servo_3_cw", "servo_3_ccw", "servo_4_cw", "servo_4_ccw", 
@@ -31,7 +31,7 @@ const char* buttonActionCodes[] = { "none", "surge_forward", "surge_backward", "
     "flip_camera_1_horizontally", "flip_camera_2_horizontally", "flip_camera_3_horizontally", "flip_camera_4_horizontally", 
     "camera_1_screenshot", "camera_2_screenshot", "camera_3_screenshot", "camera_4_screenshot", 
     "use_servo_angle_preset_1", "use_servo_angle_preset_2", "use_servo_angle_preset_3", 
-    "roll_cw", "roll_ccw", "configuration_mode", "fast_mode", "invert_controls"};
+    "roll_cw", "roll_ccw", "configuration_mode", "toggle_fast_mode", "hold_fast_mode", "invert_controls"};
 
 enum class AxisAction { NONE, SURGE, SWAY, YAW, ROLL, HEAVE, SIZE };
 const char* axisActionLabels[] = { "None", "Surge", "Sway", "Yaw", "Roll" ,"Heave" };

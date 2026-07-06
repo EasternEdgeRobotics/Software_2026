@@ -109,7 +109,11 @@ bool brighten_led_latch_1 = false;
 bool brighten_led_latch_2 = false;
 bool dim_led_latch_1 = false;
 bool dim_led_latch_2 = false;
+
 bool fast_mode_latch = false;
+bool fast_mode_toggle_state = false;
+bool fast_mode_toggle_latch = false;
+
 bool invert_controls_latch = false;
 
 bool thruster_macro_latch_1 = false;
@@ -910,7 +914,8 @@ int main(int argc, char **argv) {
         bool Servo_3_CCW_Pressed = false;
         bool Servo_4_CW_Pressed = false;
         bool Servo_4_CCW_Pressed = false;
-        bool fast_mode_toggle = false;
+        bool fast_mode_toggle_pressed = false;
+        bool fast_mode_hold_pressed = false;    
         bool invert_controls_toggle = false;
         bool thrusterMacro1_Pressed = false;
         bool thrusterMacro2_Pressed = false;
@@ -1193,8 +1198,11 @@ int main(int argc, char **argv) {
                         case ButtonAction::CAMERA_4_SCREENSHOT:
                             cam4ScreenshotButtonPressed = true;
                             break;
-                        case ButtonAction::FAST_MODE:
-                            fast_mode_toggle = true;
+                        case ButtonAction::FAST_MODE_HOLD:
+                            fast_mode_hold_pressed = true;
+                            break;
+                        case ButtonAction::FAST_MODE_TOGGLE:
+                            fast_mode_toggle_pressed = true;
                             break;
                         case ButtonAction::USE_SERVO_ANGLE_PRESET_1:
                             Servo1Angle = bluestar_config.servo_1_preset_angles[0];
@@ -1325,7 +1333,7 @@ int main(int argc, char **argv) {
             if (keys[SDL_SCANCODE_KP_4]) thrusterMacro4_Pressed = true;
 
             if (keys[SDL_SCANCODE_ESCAPE]) power.power = 0;
-            if (keys[SDL_SCANCODE_V]) fast_mode_toggle = true;
+            if (keys[SDL_SCANCODE_V]) fast_mode_toggle_pressed = true;
 
             ImGui::SeparatorText("Fast Mode Adjustment");
             ImGui::SliderInt("Fast Mode Power", &fast_mode_settings.power, 0, 100);
@@ -1524,28 +1532,43 @@ int main(int argc, char **argv) {
             } else {
                 *led_latch_dim[i] = false;
             }
-            
-            if (invert_controls_toggle) {
-                if (!invert_controls_latch) invert_controls = !invert_controls;
-                invert_controls_latch = true;
-            } else {
-                invert_controls_latch = false;
+        }
+
+        if (invert_controls_toggle) {
+            if (!invert_controls_latch) invert_controls = !invert_controls;
+            invert_controls_latch = true;
+        } else {
+            invert_controls_latch = false;
+        }
+
+        if (fast_mode_toggle_pressed) {
+            if (!fast_mode_toggle_latch) {
+                fast_mode_toggle_state = !fast_mode_toggle_state;
             }
-            if (fast_mode_toggle) {
-                if (!fast_mode_latch) {
-                    fast_mode = !fast_mode;
-                    if (fast_mode) {
-                        previous_power_settings = power;
-                        power = fast_mode_settings;
-                    }
-                    else {
-                        power = previous_power_settings;
-                    }
-                }
-                fast_mode_latch = true;
-            } else {
-                fast_mode_latch = false;
+
+            fast_mode_toggle_latch = true;
+        } else {
+            fast_mode_toggle_latch = false;
+        }
+
+        const bool fast_mode_requested =
+            fast_mode_toggle_state || fast_mode_hold_pressed;
+
+        if (fast_mode_requested) {
+            if (!fast_mode_latch) {
+                previous_power_settings = power;
             }
+
+            fast_mode = true;
+            power = fast_mode_settings;
+            fast_mode_latch = true;
+        } else {
+            if (fast_mode_latch) {
+                power = previous_power_settings;
+            }
+
+            fast_mode = false;
+            fast_mode_latch = false;
         }
 
         if (invert_controls)
