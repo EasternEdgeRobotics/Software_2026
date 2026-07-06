@@ -4,6 +4,7 @@
 #include <array>
 #include <unordered_map>
 #include <algorithm>
+#include <cstring>
 
 using namespace std;
 
@@ -58,6 +59,7 @@ class UserConfig {
         
         vector<ButtonAction> buttonActions;
         vector<AxisAction> axisActions;
+        vector<AxisAction> touchpadAxisActions;
 
         bool show_co_pilot_window = false;
         bool show_camera_window = false;

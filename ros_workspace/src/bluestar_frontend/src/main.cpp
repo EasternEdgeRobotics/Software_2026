@@ -289,6 +289,14 @@ bool loadUserConfigFromJson(
                     );
                 }
             }
+
+            if (mappings.contains("touchpad_axes")) {
+                for (auto& mapping : mappings["touchpad_axes"].items()) {
+                    output.touchpadAxisActions.push_back(
+                        stringToAxisAction(mapping.value())
+                    );
+                }
+            }
         }
 
         return true;
@@ -316,40 +324,42 @@ bool loadUserConfigByName(
 }
 
 struct ControllerState {
-    SDL_Joystick* joystick = nullptr;
+    SDL_Gamepad* gamepad = nullptr;
     SDL_JoystickID instanceId = 0;
 };
 
 bool hasController(const ControllerState& controller) {
-    return controller.joystick && SDL_JoystickConnected(controller.joystick);
+    return controller.gamepad && SDL_GamepadConnected(controller.gamepad);
 }
 
 void closeController(ControllerState& controller) {
-    if (controller.joystick) {
-        SDL_CloseJoystick(controller.joystick);
-        controller.joystick = nullptr;
+    if (controller.gamepad) {
+        SDL_CloseGamepad(controller.gamepad);
+        controller.gamepad = nullptr;
     }
 
     controller.instanceId = 0;
 }
 
-std::string joystickGuidToString(SDL_Joystick* joystick) {
-    if (!joystick) {
-        return "";
-    }
-
+std::string joystickGuidToString(SDL_JoystickID instanceId) {
     char guidString[33] = {};
     SDL_GUIDToString(
-        SDL_GetJoystickGUID(joystick),
+        SDL_GetGamepadGUIDForID(instanceId),
         guidString,
         sizeof(guidString));
 
     return guidString;
 }
 
-float getJoystickAxisNormalized(SDL_Joystick* joystick, int axisIndex) {
-    const Sint16 rawAxisValue = SDL_GetJoystickAxis(joystick, axisIndex);
+std::string currentjoystickGuid(const ControllerState& controller) {
+    if (!hasController(controller)) {
+        return "";
+    }
 
+    return joystickGuidToString(controller.instanceId);
+}
+
+float normalizeSignedAxis(Sint16 rawAxisValue) {
     if (rawAxisValue < 0) {
         return static_cast<float>(rawAxisValue) / 32768.0f;
     }
@@ -357,19 +367,84 @@ float getJoystickAxisNormalized(SDL_Joystick* joystick, int axisIndex) {
     return static_cast<float>(rawAxisValue) / 32767.0f;
 }
 
-void ensureUserConfigActionSizes(
-    UserConfig& config,
-    int buttonCount,
-    int axisCount)
-{
-    if (buttonCount > 0 &&
-        config.buttonActions.size() < static_cast<size_t>(buttonCount)) {
-        config.buttonActions.resize(buttonCount, ButtonAction::NONE);
+float getJoystickAxisNormalized(SDL_Gamepad* gamepad, SDL_GamepadAxis axis) {
+    return normalizeSignedAxis(SDL_GetGamepadAxis(gamepad, axis));
+}
+
+
+float getTouchpadVirtualAxisValue(SDL_Gamepad* gamepad, int touchpadAxisIndex, bool& fingerDown) {
+    fingerDown = false;
+
+    if (!gamepad) {
+        return 0.0f;
     }
 
-    if (axisCount > 0 &&
-        config.axisActions.size() < static_cast<size_t>(axisCount)) {
-        config.axisActions.resize(axisCount, AxisAction::NONE);
+    const int touchpad = touchpadAxisIndex / 2;
+    const bool useX = touchpadAxisIndex % 2 == 0;
+
+    if (touchpad < 0 || touchpad >= SDL_GetNumGamepadTouchpads(gamepad)) {
+        return 0.0f;
+    }
+
+    if (SDL_GetNumGamepadTouchpadFingers(gamepad, touchpad) <= 0) {
+        return 0.0f;
+    }
+
+    bool state = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float pressure = 0.0f;
+
+    if (!SDL_GetGamepadTouchpadFinger(gamepad, touchpad, 0, &state, &x, &y, &pressure)) {
+        return 0.0f;
+    }
+
+    if (!state) {
+        return 0.0f;
+    }
+
+    fingerDown = true;
+
+    // SDL touchpad coordinates are 0..1.
+    // Convert to axis-ish -1..1, centered on the touchpad.
+    const float value01 = useX ? x : y;
+    return value01 * 2.0f - 1.0f;
+}
+
+std::string touchpadAxisLabel(int touchpadAxisIndex) {
+    const int touchpad = touchpadAxisIndex / 2;
+    const bool useX = touchpadAxisIndex % 2 == 0;
+
+    return "Touchpad " + std::to_string(touchpad) + " " +
+        std::string(useX ? "X" : "Y");
+}
+
+void ensureUserConfigActionSizes(UserConfig& config, SDL_Gamepad* gamepad) {
+    if (!gamepad) {
+        return;
+    }
+
+    if (config.buttonActions.size() <
+        static_cast<size_t>(SDL_GAMEPAD_BUTTON_COUNT)) {
+        config.buttonActions.resize(
+            SDL_GAMEPAD_BUTTON_COUNT,
+            ButtonAction::NONE);
+    }
+
+    if (config.axisActions.size() <
+        static_cast<size_t>(SDL_GAMEPAD_AXIS_COUNT)) {
+        config.axisActions.resize(
+            SDL_GAMEPAD_AXIS_COUNT,
+            AxisAction::NONE);
+    }
+
+    const int touchpadAxisCount = SDL_GetNumGamepadTouchpads(gamepad) * 2;
+
+    if (config.touchpadAxisActions.size() <
+        static_cast<size_t>(touchpadAxisCount)) {
+        config.touchpadAxisActions.resize(
+            touchpadAxisCount,
+            AxisAction::NONE);
     }
 }
 
@@ -381,20 +456,20 @@ void openFirstController(ControllerState& controller) {
     closeController(controller);
 
     int joystickCount = 0;
-    SDL_JoystickID* joysticks = SDL_GetJoysticks(&joystickCount);
+    SDL_JoystickID* joysticks = SDL_GetGamepads(&joystickCount);
 
     if (!joysticks) {
         return;
     }
 
     if (joystickCount > 0) {
-        controller.joystick = SDL_OpenJoystick(joysticks[0]);
+        controller.gamepad = SDL_OpenGamepad(joysticks[0]);
 
-        if (controller.joystick) {
-            controller.instanceId = SDL_GetJoystickID(controller.joystick);
+        if (controller.gamepad) {
+            controller.instanceId = SDL_GetGamepadID(controller.gamepad);
 
             std::cout << "Opened controller: "
-                      << SDL_GetJoystickName(controller.joystick)
+                      << SDL_GetGamepadName(controller.gamepad)
                       << std::endl;
         } else {
             std::cerr << "Failed to open controller: "
@@ -408,16 +483,16 @@ void openFirstController(ControllerState& controller) {
 
 bool validateUserConfig(
     const UserConfig& config,
-    SDL_Joystick* joystick,
+    const ControllerState& controller,
     std::string& error)
 {
-    if (!joystick || !SDL_JoystickConnected(joystick)) {
+    if (!hasController(controller)) {
         error = "No controller connected";
         return false;
     }
 
-    const char* joystickName = SDL_GetJoystickName(joystick);
-    const std::string joystickGuid = joystickGuidToString(joystick);
+    const char* joystickName = SDL_GetGamepadName(controller.gamepad);
+    const std::string joystickGuid = currentjoystickGuid(controller);
 
     if (!config.controllerGuid.empty()) {
         if (config.controllerGuid != joystickGuid) {
@@ -433,17 +508,24 @@ bool validateUserConfig(
         error = "Config does not contain controller identity metadata";
         return false;
     }
-
-    const int buttonCount = SDL_GetNumJoystickButtons(joystick);
-    const int axisCount = SDL_GetNumJoystickAxes(joystick);
-
-    if (config.buttonActions.size() > static_cast<size_t>(buttonCount)) {
-        error = "Config expects more buttons than the controller has";
+    
+    if (config.buttonActions.size() >
+        static_cast<size_t>(SDL_GAMEPAD_BUTTON_COUNT)) {
+        error = "Config expects more gamepad buttons than SDL exposes";
         return false;
     }
 
-    if (config.axisActions.size() > static_cast<size_t>(axisCount)) {
-        error = "Config expects more axes than the controller has";
+    if (config.axisActions.size() >
+        static_cast<size_t>(SDL_GAMEPAD_AXIS_COUNT)) {
+        error = "Config expects more gamepad axes than SDL exposes";
+        return false;
+    }
+
+    const int touchpadAxisCount = SDL_GetNumGamepadTouchpads(controller.gamepad) * 2;
+
+    if (config.touchpadAxisActions.size() >
+        static_cast<size_t>(touchpadAxisCount)) {
+        error = "Config expects more touchpad axes than gamepad exposes";
         return false;
     }
 
@@ -466,7 +548,7 @@ int main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 
 
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << std::endl;
         return -1;
     }
@@ -587,7 +669,7 @@ int main(int argc, char **argv) {
 
             if (validateUserConfig(
                     cliUserConfig,
-                    controller.joystick,
+                    controller,
                     validationError
                 )) {
                 user_config = cliUserConfig;
@@ -770,21 +852,21 @@ int main(int argc, char **argv) {
                 done = true;
             }
 
-            if (event.type == SDL_EVENT_JOYSTICK_ADDED) {
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED) {
                 if (!hasController(controller)) {
                     openFirstController(controller);
                 }
             }
 
-            if (event.type == SDL_EVENT_JOYSTICK_REMOVED) {
-                if (event.jdevice.which == controller.instanceId) {
+            if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                if (event.gdevice.which == controller.instanceId) {
                     std::cout << "Controller disconnected" << std::endl;
                     closeController(controller);
                 }
             }
         }
 
-        if (controller.joystick && !SDL_JoystickConnected(controller.joystick)) {
+        if (controller.gamepad && !SDL_GamepadConnected(controller.gamepad)) {
             closeController(controller);
         }
 
@@ -980,20 +1062,16 @@ int main(int argc, char **argv) {
             }
 
             if (hasController(controller)) {
-                const int buttonCount =
-                    SDL_GetNumJoystickButtons(controller.joystick);
+                ensureUserConfigActionSizes(user_config, controller.gamepad);
 
-                const int axisCount =
-                    SDL_GetNumJoystickAxes(controller.joystick);
+                for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
+                    const auto button = static_cast<SDL_GamepadButton>(i);
 
-                ensureUserConfigActionSizes(user_config, buttonCount, axisCount);
-
-                for (int i = 0; i < buttonCount; i++) {
-                    if (i >= static_cast<int>(user_config.buttonActions.size())) {
+                    if (!SDL_GamepadHasButton(controller.gamepad, button)) {
                         continue;
                     }
 
-                    if (!SDL_GetJoystickButton(controller.joystick, i)) {
+                    if (!SDL_GetGamepadButton(controller.gamepad, button)) {
                         continue;
                     }
 
@@ -1138,19 +1216,63 @@ int main(int argc, char **argv) {
                     }
                 }
 
-                for (int i = 0; i < axisCount; i++) {
+                for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
                     if (i >= static_cast<int>(user_config.axisActions.size())) {
                         continue;
                     }
 
+                    const auto axis = static_cast<SDL_GamepadAxis>(i);
+
+                    if (!SDL_GamepadHasAxis(controller.gamepad, axis)) {
+                        continue;
+                    }
+
                     const float axisValue =
-                        getJoystickAxisNormalized(controller.joystick, i);
+                        getJoystickAxisNormalized(controller.gamepad, axis);
 
                     if (std::abs(axisValue) <= user_config.deadzone) {
                         continue;
                     }
 
                     switch (user_config.axisActions[i]) {
+                        case AxisAction::SURGE:
+                            if (surge == 0) surge = -static_cast<int>(axisValue * 100);
+                            break;
+                        case AxisAction::SWAY:
+                            if (sway == 0) sway = -static_cast<int>(axisValue * 100);
+                            break;
+                        case AxisAction::YAW:
+                            if (yaw == 0) yaw = -static_cast<int>(axisValue * 100);
+                            break;
+                        case AxisAction::ROLL:
+                            if (roll == 0) roll = -static_cast<int>(axisValue * 100);
+                            break;
+                        case AxisAction::HEAVE:
+                            if (heave == 0) heave = -static_cast<int>(axisValue * 100);
+                            break;
+                        default:
+                            break;
+                    }
+                }
+
+                const int touchpadAxisCount = SDL_GetNumGamepadTouchpads(controller.gamepad) * 2;
+                for (int i = 0; i < touchpadAxisCount; ++i) {
+                    if (i >= static_cast<int>(user_config.touchpadAxisActions.size())) {
+                        continue;
+                    }
+
+                    bool fingerDown = false;
+                    const float axisValue =getTouchpadVirtualAxisValue(controller.gamepad, i, fingerDown);
+
+                    if (!fingerDown) {
+                        continue;
+                    }
+
+                    if (std::abs(axisValue) <= user_config.deadzone) {
+                        continue;
+                    }
+
+                    switch (user_config.touchpadAxisActions[i]) {
                         case AxisAction::SURGE:
                             if (surge == 0) surge = -static_cast<int>(axisValue * 100);
                             break;
@@ -1785,14 +1907,11 @@ int main(int argc, char **argv) {
                     }
 
                     if (hasController(controller)) {
-                        const int buttonCount = SDL_GetNumJoystickButtons(controller.joystick);
-                        const int axisCount = SDL_GetNumJoystickAxes(controller.joystick);
-                        const char* joystickName = SDL_GetJoystickName(controller.joystick);
-
-                        ensureUserConfigActionSizes(user_config, buttonCount, axisCount);
+                        ensureUserConfigActionSizes(user_config, controller.gamepad);
+                        const char* joystickName = SDL_GetGamepadName(controller.gamepad);
                         
                         ImGui::Text("Connected Controller: %s", joystickName ? joystickName : "Unknown");
-                        ImGui::Text("Controller GUID: %s", joystickGuidToString(controller.joystick).c_str());
+                        ImGui::Text("Controller GUID: %s", currentjoystickGuid(controller).c_str());
 
                         ImGui::Text("Axis Deadzone");
                         ImGui::SameLine();
@@ -1800,12 +1919,19 @@ int main(int argc, char **argv) {
 
                         ImGui::SeparatorText("Buttons");
 
-                        for (int i = 0; i < buttonCount; i++) {
-                            const bool pressed = SDL_GetJoystickButton(controller.joystick, i);
+                        for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; ++i) {
+                            const auto button = static_cast<SDL_GamepadButton>(i);
+
+                            if (!SDL_GamepadHasButton(controller.gamepad, button)) {
+                                continue;
+                            }
+
+                            const bool pressed = SDL_GetGamepadButton(controller.gamepad, button);
+                            const char* buttonName = SDL_GetGamepadStringForButton(button);
 
                             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, pressed ? 0.0f : 1.0f, 1.0f, 1.0f));
 
-                            ImGui::Text("Button %d", i);
+                            ImGui::Text("%s", buttonName ? buttonName : ("Button " + std::to_string(i)).c_str());
                             ImGui::PopStyleColor();
 
                             ImGui::SameLine();
@@ -1819,13 +1945,18 @@ int main(int argc, char **argv) {
 
                         ImGui::SeparatorText("Axes");
 
-                        for (int i = 0; i < axisCount; i++) {
-                            const float axisValue =
-                                getJoystickAxisNormalized(controller.joystick, i);
+                        for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+                            const auto axis = static_cast<SDL_GamepadAxis>(i);
+
+                            if (!SDL_GamepadHasAxis(controller.gamepad, axis)) {
+                                continue;
+                            }
+
+                            const float axisValue = getJoystickAxisNormalized(controller.gamepad, axis);
+                            const char* axisName = SDL_GetGamepadStringForAxis(axis);
 
                             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f - std::abs(axisValue), 1.0f, 1.0f));
-
-                            ImGui::Text("Axis %d: %.3f", i, axisValue);
+                            ImGui::Text("%s: %.3f", axisName ? axisName : ("Axis " + std::to_string(i)).c_str(), axisValue);
                             ImGui::PopStyleColor();
 
                             ImGui::SameLine();
@@ -1836,6 +1967,34 @@ int main(int argc, char **argv) {
                                 axisActionLabels,
                                 static_cast<int>(AxisAction::SIZE));
                         }
+
+                        const int touchpadCount = SDL_GetNumGamepadTouchpads(controller.gamepad);
+
+                        if (touchpadCount > 0) {
+                            ImGui::SeparatorText("Touchpad Axes");
+                            const int touchpadAxisCount = touchpadCount * 2;
+
+                            for (int i = 0; i < touchpadAxisCount; ++i) {
+                                bool fingerDown = false;
+                                const float axisValue =getTouchpadVirtualAxisValue(controller.gamepad, i, fingerDown);
+
+                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(fingerDown ? 0.0f : 0.6f, fingerDown ? 1.0f - std::abs(axisValue) : 0.6f, 1.0f, 1.0f));
+
+                                const std::string label = touchpadAxisLabel(i);
+
+                                ImGui::Text("%s: %.3f%s", label.c_str(), axisValue, fingerDown ? "" : " / no finger");
+
+                                ImGui::PopStyleColor();
+                                ImGui::SameLine();
+
+                                ImGui::Combo(
+                                    (std::string("##touchpad_axis") + std::to_string(i)).c_str(),
+                                    reinterpret_cast<int*>(&user_config.touchpadAxisActions[i]),
+                                    axisActionLabels,
+                                    static_cast<int>(AxisAction::SIZE));
+                            }
+                        }
+
                     } else {
                         ImGui::Text("No Controller Connected.");
                     }
@@ -1874,8 +2033,8 @@ int main(int argc, char **argv) {
                         json configJson;
                         configJson["name"] = user_config.name;
 
-                        const char* controllerName = SDL_GetJoystickName(controller.joystick);
-                        const std::string controllerGuid = joystickGuidToString(controller.joystick);
+                        const char* controllerName = SDL_GetGamepadName(controller.gamepad);
+                        const std::string controllerGuid = currentjoystickGuid(controller);
 
                         configJson["controller1"] = controllerName ? controllerName : "";
                         configJson["controller1_guid"] = controllerGuid;
@@ -1892,6 +2051,9 @@ int main(int argc, char **argv) {
                         }
                         for (size_t i = 0; i < user_config.axisActions.size(); i++) {
                             configJson["mappings"]["0"]["axes"][i] = axisActionCodes[static_cast<int>(user_config.axisActions[i])];
+                        }
+                        for (size_t i = 0; i < user_config.touchpadAxisActions.size(); i++) {
+                            configJson["mappings"]["0"]["touchpad_axes"][i] = axisActionCodes[static_cast<int>(user_config.touchpadAxisActions[i])];
                         }
                         
                         configJson["cam1_enable_crop"] = cam1ScreenshotCropEnabled;
