@@ -1,10 +1,18 @@
 # Iceberg Mapping
-## Iceberg Mapper
-Requires the following python packages:
+## Required Packages
+### pip
+Generic:
 ```
-pip install matplotlib tk
+pip install matplotlib tk opencv-python numpy
 ```
 
+### uv
+Sync the repo with uv.
+```
+uv sync
+```
+
+## Iceberg Mapper
 
 ## Iceberg Depth
 ### Keys:

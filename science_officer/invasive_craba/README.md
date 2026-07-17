@@ -1,8 +1,20 @@
 # Invasive Crab Detection
 ## Required Packages:
-Generic: `pip install opencv-python ultralytics numpy`
+### pip
+Generic: 
+```
+pip install opencv-python ultralytics numpy
+```
+macOS (Python 3.13 and lower): 
+```
+pip install opencv-python ultralytics numpy coremltools
+```
 
-macOS (Python 3.13 and lower): `pip install opencv-python ultralytics numpy coremltools`
+### uv
+Sync the repo with uv.
+```
+uv sync
+```
 
 ## Keys:
 | Key | Action             |

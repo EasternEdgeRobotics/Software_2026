@@ -1,0 +1,11 @@
+[project]
+name = "coral-garden"
+version = "1.0.0"
+description = "Eastern Edge's Coral Garden analysis solutions."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.1",
+    "opencv-python>=5.0.0.93",
+    "requests>=2.34.2",
+]

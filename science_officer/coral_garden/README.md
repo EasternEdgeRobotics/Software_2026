@@ -1,4 +1,16 @@
 # Science Officer - Coral Garden
+## Required packages:
+### pip
+Generic:
+```
+pip install opencv-python numpy requests
+```
+### uv
+Sync the repo with uv.
+```
+uv sync
+```
+
 ## webodm_upload.py
 Used by the [BlueStar Science Officer GUI](/ros_workspace/src/bluestar_officer_frontend/) for uploading to WebODM automatically.
 
