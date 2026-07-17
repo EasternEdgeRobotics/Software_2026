@@ -28,7 +28,7 @@ This project uses ROS2 Jazzy.
 More details [here](./ros_workspace/)
 
 ### Tools
-Assorted tools useful for BlueStar, or developing for BlueStar.
+Assorted tools useful for BlueStar, or developing for BlueStar. More details [here](./Tools/)
 
 ### Assets
 Assets used in BlueStar.
@@ -41,4 +41,3 @@ The firmware running on BlueStar's onboard RP2040 microcontroller, which communi
 
 ### Agentic AI Tools
 Agentic AI tools, such as the Github Copilot Extension, should automatically use the [copilot-instructions.md](./.github/copilot-instructions.md) file for context. This file contains useful technical information for onboarding in natural language.
-

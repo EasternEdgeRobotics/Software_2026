@@ -1,2 +1,2 @@
 # Cloudinit & netplan Configs
-Requires Raspberry Pi OS 13 Trixie or newer.
+These configs help setup the root fs on the Pi used in BlueStar. I (PC) can't remember if the cloudinit stuff was used on the main Pi SD card, but the netplan configs were.
