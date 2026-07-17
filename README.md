@@ -38,6 +38,3 @@ Tools related to the science officer tasks in the MATE 2026 mission.
 
 ### Firmware
 The firmware running on BlueStar's onboard RP2040 microcontroller, which communicates with the onboard Raspberry Pi 4B via I2c, along with the PCB schematics can be found in the [Electrical_2026 Repository](https://github.com/EasternEdgeRobotics/Electrical_2026).
-
-### Agentic AI Tools
-Agentic AI tools, such as the Github Copilot Extension, should automatically use the [copilot-instructions.md](./.github/copilot-instructions.md) file for context. This file contains useful technical information for onboarding in natural language.
