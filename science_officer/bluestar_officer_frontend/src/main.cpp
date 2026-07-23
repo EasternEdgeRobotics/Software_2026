@@ -1,11 +1,11 @@
 #include "Image.hpp"
 
-#include <glad/glad.h>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include "imgui.h"
 #include "backends/imgui_impl_sdl3.h"
-#include "backends/imgui_impl_opengl3.h"
+#include "backends/imgui_impl_sdlgpu3.h"
+#include "GpuShared.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -335,30 +335,13 @@ int main() {
         return -1;
     }
 
-    #if defined(__APPLE__)
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
-    #else
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    #endif
-
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-
     SDL_Window* window = SDL_CreateWindow(
         "Eastern Edge BlueStar Science Officer GUI",
         800,
         800,
-        SDL_WINDOW_OPENGL |
-            SDL_WINDOW_RESIZABLE |
+        SDL_WINDOW_RESIZABLE |
             SDL_WINDOW_MAXIMIZED |
-            SDL_WINDOW_HIGH_PIXEL_DENSITY);
+            SDL_WINDOW_HIGH_PIXEL_DENSITY); // no SDL_WINDOW_OPENGL
 
     if (!window) {
         std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << std::endl;
@@ -366,59 +349,62 @@ int main() {
         return -1;
     }
 
-    SDL_GLContext glContext = SDL_GL_CreateContext(window);
+    SDL_GPUDevice* gpuDevice = SDL_CreateGPUDevice(
+        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL,
+        true, // debug mode
+        nullptr);
 
-    if (!glContext) {
-        std::cerr << "SDL_GL_CreateContext failed: " << SDL_GetError()
-                << std::endl;
+    if (!gpuDevice) {
+        std::cerr << "SDL_CreateGPUDevice failed: " << SDL_GetError()
+                  << std::endl;
         SDL_DestroyWindow(window);
         SDL_Quit();
         return -1;
     }
 
-    if (!SDL_GL_MakeCurrent(window, glContext)) {
-        std::cerr << "SDL_GL_MakeCurrent failed: " << SDL_GetError()
-                << std::endl;
-        SDL_GL_DestroyContext(glContext);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
+    if (!SDL_ClaimWindowForGPUDevice(gpuDevice, window)) {
+        std::cerr << "SDL_ClaimWindowForGPUDevice failed: " << SDL_GetError()
+                  << std::endl;
         return -1;
     }
 
-    SDL_GL_SetSwapInterval(1);
+    SDL_SetGPUSwapchainParameters(
+        gpuDevice,
+        window,
+        SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+        SDL_GPU_PRESENTMODE_VSYNC);
 
-    if (!gladLoadGLLoader((GLADloadproc)SDL_GL_GetProcAddress)) {
-        std::cerr << "Failed to initialize GLAD" << std::endl;
-        SDL_GL_DestroyContext(glContext);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
+    if (!initGpuShared(gpuDevice)) {
+        std::cerr << "Failed to init shared GPU resources" << std::endl;
         return -1;
     }
-
-    // OpenGL info
-    const GLubyte* version = glGetString(GL_VERSION);
-    const GLubyte* renderer = glGetString(GL_RENDERER);
-
-    // std::cerr << "GL_VERSION: "
-    //         << (version ? reinterpret_cast<const char*>(version) : "null")
-    //         << std::endl;
-    // std::cerr << "GL_RENDERER: "
-    //         << (renderer ? reinterpret_cast<const char*>(renderer) : "null")
-    //         << std::endl;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     ImGui::StyleColorsDark();
-    ImGui_ImplSDL3_InitForOpenGL(window, glContext);
 
-    #if defined(__APPLE__)
-    const char* glslVersion = "#version 410";
-    #else
-    const char* glslVersion = "#version 330";
-    #endif
+    ImGui_ImplSDL3_InitForSDLGPU(window);
 
-    ImGui_ImplOpenGL3_Init(glslVersion);
+    ImGui_ImplSDLGPU3_InitInfo initInfo = {};
+    initInfo.Device = gpuDevice;
+    initInfo.ColorTargetFormat =
+        SDL_GetGPUSwapchainTextureFormat(gpuDevice, window);
+    initInfo.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
+    ImGui_ImplSDLGPU3_Init(&initInfo);
+
+    const char* gpuBackend = SDL_GetGPUDeviceDriver(gpuDevice);
+
+    SDL_PropertiesID gpuProps = SDL_GetGPUDeviceProperties(gpuDevice);
+
+    const char* gpuName = SDL_GetStringProperty(
+        gpuProps, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+
+    const char* gpuDriverName = SDL_GetStringProperty(
+        gpuProps, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, "unknown");
+
+    const char* gpuDriverVersion = SDL_GetStringProperty(
+        gpuProps, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, "unknown");
 
     const fs::path configPath = defaultConfigPath();
 
@@ -434,7 +420,8 @@ int main() {
     }
     
     //create images
-    unsigned int noSignal = loadEmbeddedTexture(nosignal_jpg, nosignal_jpg_len);
+    ImTextureID noSignal = loadEmbeddedTexture(
+        gpuDevice, nosignal_jpg, nosignal_jpg_len);
 
     Camera cam1(bluestar_config.cam1ip, bluestar_config.cam1_video_caps, bluestar_config.cam1_audio_caps, noSignal, 1);
     Camera cam2(bluestar_config.cam2ip, bluestar_config.cam2_video_caps, bluestar_config.cam2_audio_caps, noSignal, 2);
@@ -624,8 +611,17 @@ int main() {
             continue;
         }
 
-        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDLGPU3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+
+        // Camera GPU work happens BEFORE ImGui's render pass.
+        SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpuDevice);
+
+        cam1.prepare(cmd);
+        cam2.prepare(cmd);
+        cam3.prepare(cmd);
+        cam4.prepare(cmd);
+
         ImGui::NewFrame();
 
         const bool webodmUploadRunning = pollWebodmUpload();
@@ -1096,14 +1092,17 @@ int main() {
                     ImGui::SameLine(); 
                     ImGui::TextUnformatted(cameraStreamBackendName());
 
-                    ImGui::Text("OpenGL Version:");
-                    ImGui::SameLine(); 
-                    ImGui::TextUnformatted((version ? reinterpret_cast<const char*>(version) : "null"));
+                    ImGui::Text("GPU Backend:");
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(gpuBackend ? gpuBackend : "null");
 
-                    ImGui::Text("OpenGL Renderer:");
-                    ImGui::SameLine(); 
-                    ImGui::TextUnformatted((renderer ? reinterpret_cast<const char*>(renderer) : "null"));
-                    
+                    ImGui::Text("GPU:");
+                    ImGui::SameLine();
+                    ImGui::TextUnformatted(gpuName);
+
+                    ImGui::Text("GPU Driver:");
+                    ImGui::SameLine();
+                    ImGui::Text("%s %s", gpuDriverName, gpuDriverVersion);
                     ImGui::EndTabItem();
                 }
                 
@@ -1133,20 +1132,34 @@ int main() {
             ImGui::End();
         }
 
-        int drawableWidth = 0;
-        int drawableHeight = 0;
-        SDL_GetWindowSizeInPixels(window, &drawableWidth, &drawableHeight);
-
-        glViewport(0, 0, drawableWidth, drawableHeight);
-        glClear(GL_COLOR_BUFFER_BIT);
-
         ImGui::Render();
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        ImDrawData* drawData = ImGui::GetDrawData();
 
-        SDL_GL_SwapWindow(window);
+        SDL_GPUTexture* swapchainTex = nullptr;
+        SDL_WaitAndAcquireGPUSwapchainTexture(
+            cmd, window, &swapchainTex, nullptr, nullptr);
+
+        if (swapchainTex) {
+            ImGui_ImplSDLGPU3_PrepareDrawData(drawData, cmd);
+
+            SDL_GPUColorTargetInfo target = {};
+            target.texture = swapchainTex;
+            target.load_op = SDL_GPU_LOADOP_CLEAR;
+            target.store_op = SDL_GPU_STOREOP_STORE;
+            target.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+
+            SDL_GPURenderPass* pass =
+                SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+            ImGui_ImplSDLGPU3_RenderDrawData(drawData, cmd, pass);
+            SDL_EndGPURenderPass(pass);
+        }
+
+        SDL_SubmitGPUCommandBuffer(cmd);
     }
 
-    ImGui_ImplOpenGL3_Shutdown();
+    SDL_WaitForGPUIdle(gpuDevice);
+
+    ImGui_ImplSDLGPU3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
 
@@ -1155,7 +1168,9 @@ int main() {
     cam3.stop();
     cam4.stop();
 
-    SDL_GL_DestroyContext(glContext);
+    shutdownGpuShared();
+    SDL_ReleaseWindowFromGPUDevice(gpuDevice, window);
+    SDL_DestroyGPUDevice(gpuDevice);
     SDL_DestroyWindow(window);
     SDL_Quit();
     

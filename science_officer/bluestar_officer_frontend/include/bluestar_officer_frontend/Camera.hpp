@@ -1,8 +1,8 @@
 #ifndef CAMERAS_HPP
 #define CAMERAS_HPP
 
-#include <glad/glad.h>
-#include <imgui.h>
+#include <SDL3/SDL.h>
+#include "imgui.h"
 
 #include <chrono>
 #include <memory>
@@ -20,9 +20,11 @@ public:
         char (&urlRef)[512], 
         char (&videoCapsRef)[1024],
         char (&audioCapsRef)[1024],
-        unsigned int fallback, 
+        ImTextureID fallback, 
         int cameraNumber);
     ~Camera();
+
+    void prepare(SDL_GPUCommandBuffer* cmd);
 
     void start();
     void stop();
@@ -43,17 +45,23 @@ public:
 
 private:
     void syncStream();
-    void uploadFrame();
-    void ensureFbo(int width, int height);
-    void destroyGlResources();
     bool saveScreenshot();
     void drainScreenshotWrites(bool wait);
     void drawScreenshotCropOverlay(const ImVec2& imageMin, const ImVec2& imageMax) const;
+    void ensureTargets(int width, int height);
+    void destroyGpuResources();
+    bool readbackRgba(std::vector<uint8_t>& outPixels);
+
+    SDL_GPUTexture* texY_ = nullptr;
+    SDL_GPUTexture* texUV_ = nullptr;
+    SDL_GPUTexture* rgbaTex_ = nullptr;
+    SDL_GPUTransferBuffer* uploadBuf_ = nullptr;
+    size_t uploadBufSize_ = 0;
 
     char (&urlPtr)[512];
     char (&videoCapsPtr)[1024];
     char (&audioCapsPtr)[1024];
-    unsigned int fallback;
+    ImTextureID fallback;
     int cameraNumber = 0;
     std::string label;
 
@@ -69,16 +77,11 @@ private:
 
     std::string screenshotSuffix = "section_0";
     std::string screenshotDirectory;
-    
-    GLuint texY = 0;
-    GLuint texUV = 0;
-    GLuint fbo = 0;
-    GLuint fboTex = 0;
+
+    SDL_GPUTextureSamplerBinding displayBinding_ = {};
 
     int frameWidth = 0;
     int frameHeight = 0;
-    int fboWidth = 0;
-    int fboHeight = 0;
 
     bool screenshotCropEnabled = false;
     float screenshotCropLeft = 0.0f;

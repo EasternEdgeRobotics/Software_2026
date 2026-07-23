@@ -21,6 +21,7 @@
 #include <future>
 #include <algorithm>
 #include <cmath>
+#include "GpuShared.hpp"
 
 namespace fs = std::filesystem;
 
@@ -34,138 +35,11 @@ constexpr auto kInitialFrameTimeout = std::chrono::seconds(8);
 constexpr auto kFrameTimeout = std::chrono::seconds(3);
 constexpr auto kReconnectCooldown = std::chrono::seconds(2);
 
-static const char* kVertSrc = R"(
-#version 330 core
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
-out vec2 v_uv;
-void main() {
-    v_uv = a_uv;
-    gl_Position = vec4(a_pos, 0.0, 1.0);
-}
-)";
-
-static const char* kFragSrc = R"(
-#version 330 core
-in vec2 v_uv;
-out vec4 frag_color;
-uniform sampler2D tex_y;
-uniform sampler2D tex_uv;
-void main() {
-    float y = texture(tex_y, v_uv).r;
-    vec2 uv = texture(tex_uv, v_uv).rg;
-    float cb = uv.x - 0.5;
-    float cr = uv.y - 0.5;
-    float r = y + 1.402 * cr;
-    float g = y - 0.34414 * cb - 0.71414 * cr;
-    float b = y + 1.772 * cb;
-    frag_color = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
-}
-)";
-
-struct FullscreenQuad {
-    GLuint vao = 0;
-    GLuint vbo = 0;
-
-    void init() {
-        static const float verts[] = {
-            -1.0f, +1.0f, 0.0f, 0.0f,
-            +1.0f, +1.0f, 1.0f, 0.0f,
-            +1.0f, -1.0f, 1.0f, 1.0f,
-            -1.0f, +1.0f, 0.0f, 0.0f,
-            +1.0f, -1.0f, 1.0f, 1.0f,
-            -1.0f, -1.0f, 0.0f, 1.0f,
-        };
-
-        glGenVertexArrays(1, &vao);
-        glGenBuffers(1, &vbo);
-
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
-
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(
-            0,
-            2,
-            GL_FLOAT,
-            GL_FALSE,
-            4 * sizeof(float),
-            (void*)0);
-
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(
-            1,
-            2,
-            GL_FLOAT,
-            GL_FALSE,
-            4 * sizeof(float),
-            (void*)(2 * sizeof(float)));
-
-        glBindVertexArray(0);
-    }
-
-    void destroy() {
-        if (vbo) {
-            glDeleteBuffers(1, &vbo);
-            vbo = 0;
-        }
-        if (vao) {
-            glDeleteVertexArrays(1, &vao);
-            vao = 0;
-        }
-    }
-};
-
-GLuint compileShader(GLenum type, const char* src) {
-    GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &src, nullptr);
-    glCompileShader(shader);
-
-    GLint ok = 0;
-    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-    if (!ok) {
-        char buf[1024];
-        glGetShaderInfoLog(shader, sizeof(buf), nullptr, buf);
-        std::cerr << "Shader compile error: " << buf << std::endl;
-    }
-
-    return shader;
-}
-
-GLuint buildShader() {
-    GLuint vs = compileShader(GL_VERTEX_SHADER, kVertSrc);
-    GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragSrc);
-
-    GLuint program = glCreateProgram();
-    glAttachShader(program, vs);
-    glAttachShader(program, fs);
-    glLinkProgram(program);
-
-    GLint ok = 0;
-    glGetProgramiv(program, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char buf[1024];
-        glGetProgramInfoLog(program, sizeof(buf), nullptr, buf);
-        std::cerr << "Shader link error: " << buf << std::endl;
-    }
-
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-
-    return program;
-}
-
 std::mutex gGstMutex;
 int gGstUsers = 0;
 GMainContext* gGstContext = nullptr;
 GMainLoop* gMainLoop = nullptr;
 std::thread gMainLoopThread;
-
-std::mutex gGlMutex;
-int gGlUsers = 0;
-GLuint gNv12Shader = 0;
-FullscreenQuad gQuad;
 
 void acquireGst() {
     std::lock_guard<std::mutex> lock(gGstMutex);
@@ -212,73 +86,6 @@ void releaseGst() {
     }
 }
 
-void acquireSharedGl() {
-    std::lock_guard<std::mutex> lock(gGlMutex);
-
-    if (gGlUsers++ == 0) {
-        gNv12Shader = buildShader();
-        gQuad.init();
-    }
-}
-
-void releaseSharedGl() {
-    std::lock_guard<std::mutex> lock(gGlMutex);
-
-    --gGlUsers;
-    if (gGlUsers == 0) {
-        if (SDL_GL_GetCurrentContext()) {
-            gQuad.destroy();
-
-            if (gNv12Shader) {
-                glDeleteProgram(gNv12Shader);
-                gNv12Shader = 0;
-            }
-        }
-    }
-}
-
-void ensurePlaneTex(
-    GLuint& tex,
-    GLenum format,
-    int width,
-    int height,
-    const uint8_t* data)
-{
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-    if (tex == 0) {
-        glGenTextures(1, &tex);
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(
-            GL_TEXTURE_2D,
-            0,
-            static_cast<GLint>(format),
-            width,
-            height,
-            0,
-            format,
-            GL_UNSIGNED_BYTE,
-            data);
-    } else {
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glTexSubImage2D(
-            GL_TEXTURE_2D,
-            0,
-            0,
-            0,
-            width,
-            height,
-            format,
-            GL_UNSIGNED_BYTE,
-            data);
-    }
-
-    glBindTexture(GL_TEXTURE_2D, 0);
-}
 
 void flipBufferVertically(
     std::vector<uint8_t>& pixels,
@@ -839,7 +646,7 @@ auto runOnGstThread(F&& fn) -> decltype(fn()) {
     return future.get();
 }
 
-Camera::Camera(char (&urlRef)[512], char (&videoCapsRef)[1024], char (&audioCapsRef)[1024], unsigned int fallback, int cameraNumber)
+Camera::Camera(char (&urlRef)[512], char (&videoCapsRef)[1024], char (&audioCapsRef)[1024], ImTextureID fallback, int cameraNumber)
     : urlPtr(urlRef),
       videoCapsPtr(videoCapsRef),
       audioCapsPtr(audioCapsRef),
@@ -855,17 +662,13 @@ Camera::~Camera() {
     stop();
 
     drainScreenshotWrites(true);
-
-    if (SDL_GL_GetCurrentContext()) {
-        destroyGlResources();
-    }
+    destroyGpuResources();
 }
 
 void Camera::start() {
     if (running) return;
 
     acquireGst();
-    acquireSharedGl();
 
     auto now = std::chrono::steady_clock::now();
     hasReceivedFrame = false;
@@ -892,8 +695,7 @@ void Camera::stop() {
     activeAudioCaps.clear();
     running = false;
     hasReceivedFrame = false;
-
-    releaseSharedGl();
+    destroyGpuResources();
     releaseGst();
 }
 
@@ -989,157 +791,30 @@ void Camera::syncStream() {
     lastReconnectAttempt = now;
 }
 
-void Camera::ensureFbo(int width, int height) {
-    if (fbo != 0 && fboWidth == width && fboHeight == height) {
-        return;
-    }
-
-    if (fbo != 0) {
-        glDeleteFramebuffers(1, &fbo);
-        fbo = 0;
-    }
-
-    if (fboTex != 0) {
-        glDeleteTextures(1, &fboTex);
-        fboTex = 0;
-    }
-
-    glGenTextures(1, &fboTex);
-    glBindTexture(GL_TEXTURE_2D, fboTex);
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGBA,
-        width,
-        height,
-        0,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(
-        GL_FRAMEBUFFER,
-        GL_COLOR_ATTACHMENT0,
-        GL_TEXTURE_2D,
-        fboTex,
-        0);
-
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-        std::cerr << "Camera FBO incomplete" << std::endl;
-    }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-    fboWidth = width;
-    fboHeight = height;
-}
-
-void Camera::uploadFrame() {
-    if (!stream) return;
-
-    FrameData frame;
-    if (!stream->poll_frame(frame)) {
-        return;
-    }
-
-    if (frame.width <= 0 || frame.height <= 0) {
-        return;
-    }
-
-    if (frame.width != frameWidth || frame.height != frameHeight) {
-        if (texY) {
-            glDeleteTextures(1, &texY);
-            texY = 0;
-        }
-        if (texUV) {
-            glDeleteTextures(1, &texUV);
-            texUV = 0;
-        }
-        frameWidth = frame.width;
-        frameHeight = frame.height;
-    }
-
-    ensurePlaneTex(
-        texY,
-        GL_RED,
-        frame.width,
-        frame.height,
-        frame.y_plane.data());
-
-    ensurePlaneTex(
-        texUV,
-        GL_RG,
-        frame.width / 2,
-        frame.height / 2,
-        frame.uv_plane.data());
-
-    ensureFbo(frame.width, frame.height);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glViewport(0, 0, frame.width, frame.height);
-
-    glUseProgram(gNv12Shader);
-    glUniform1i(glGetUniformLocation(gNv12Shader, "tex_y"), 0);
-    glUniform1i(glGetUniformLocation(gNv12Shader, "tex_uv"), 1);
-
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, texY);
-
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_2D, texUV);
-
-    glBindVertexArray(gQuad.vao);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glBindVertexArray(0);
-
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glUseProgram(0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-    lastFrameTime = std::chrono::steady_clock::now();
-    hasReceivedFrame = true;
-
-    if (take_screenshot) {
-        take_screenshot = false;
-        if (!saveScreenshot()) {
-            std::cerr << "Failed to save screenshot" << std::endl;
-        }
-    }
-}
-
 void Camera::render(const ImVec2& size) {
-    drainScreenshotWrites(false);
-    syncStream();
-    uploadFrame();
-
     auto now = std::chrono::steady_clock::now();
     auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                          now - lastFrameTime)
                          .count();
 
-    if (fboTex != 0 && elapsedMs <= 3000) {
+    if (rgbaTex_ != nullptr && elapsedMs <= 3000) {
+        // SDL_GPU textures are top-down; no baseline flip needed.
         float u0 = flip_frame_horizontally ? 1.0f : 0.0f;
         float u1 = flip_frame_horizontally ? 0.0f : 1.0f;
-
-        float v0 = flip_frame_vertically ? 0.0f : 1.0f;
-        float v1 = flip_frame_vertically ? 1.0f : 0.0f;
+        float v0 = flip_frame_vertically ? 1.0f : 0.0f;
+        float v1 = flip_frame_vertically ? 0.0f : 1.0f;
 
         ImGui::Image(
-            (ImTextureID)(uintptr_t)fboTex,
+            (ImTextureID)(intptr_t)rgbaTex_,
             size,
             ImVec2(u0, v0),
             ImVec2(u1, v1));
-
+            
         drawScreenshotCropOverlay(
             ImGui::GetItemRectMin(),
             ImGui::GetItemRectMax());
     } else {
-        ImGui::Image((ImTextureID)(uintptr_t)fallback, size);
+        ImGui::Image(fallback, size);
     }
 }
 
@@ -1179,7 +854,7 @@ bool Camera::screenshot() {
 }
 
 bool Camera::saveScreenshot() {
-    if (fbo == 0 || fboWidth <= 0 || fboHeight <= 0) {
+    if (rgbaTex_ == nullptr || frameWidth <= 0 || frameHeight <= 0) {
         return false;
     }
 
@@ -1223,32 +898,22 @@ bool Camera::saveScreenshot() {
     fs::path file =
         dir / ("screenshot_" + std::to_string(timestamp) + suffixPart + "_" + safeLabel + ".tiff");
 
-    std::vector<uint8_t> pixels(
-        static_cast<size_t>(fboWidth) * fboHeight * 4);
-
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glReadPixels(
-        0,
-        0,
-        fboWidth,
-        fboHeight,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        pixels.data());
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-    flipBufferVertically(pixels, fboWidth, fboHeight, 4);
+    std::vector<uint8_t> pixels;
+    if (!readbackRgba(pixels)) {
+        std::cerr << "Screenshot readback failed" << std::endl;
+        return false;
+    }
 
     if (flip_frame_vertically) {
-        flipBufferVertically(pixels, fboWidth, fboHeight, 4);
+        flipBufferVertically(pixels, frameWidth, frameHeight, 4);
     }
 
     if (flip_frame_horizontally) {
-        flipBufferHorizontally(pixels, fboWidth, fboHeight, 4);
+        flipBufferHorizontally(pixels, frameWidth, frameHeight, 4);
     }
 
-    int outputWidth = fboWidth;
-    int outputHeight = fboHeight;
+    int outputWidth = frameWidth;
+    int outputHeight = frameHeight;
     std::vector<uint8_t> outputPixels = std::move(pixels);
 
     if (screenshotCropEnabled) {
@@ -1283,8 +948,8 @@ bool Camera::saveScreenshot() {
         label,
         screenshotSuffix,
         now,
-        fboWidth,
-        fboHeight,
+        frameWidth,
+        frameHeight,
         outputWidth,
         outputHeight,
         flip_frame_vertically,
@@ -1452,21 +1117,227 @@ void Camera::drawScreenshotCropOverlay(
         2.0f);
 }
 
-void Camera::destroyGlResources() {
-    if (texY) {
-        glDeleteTextures(1, &texY);
-        texY = 0;
+
+void Camera::ensureTargets(int width, int height) {
+    if (rgbaTex_ && frameWidth == width && frameHeight == height) {
+        return;
     }
-    if (texUV) {
-        glDeleteTextures(1, &texUV);
-        texUV = 0;
+
+    destroyGpuResources();
+
+    SDL_GPUDevice* device = gpuShared().device;
+
+    SDL_GPUTextureCreateInfo info = {};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.layer_count_or_depth = 1;
+    info.num_levels = 1;
+
+    info.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.width = width;
+    info.height = height;
+    texY_ = SDL_CreateGPUTexture(device, &info);
+
+    info.format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+    info.width = width / 2;
+    info.height = height / 2;
+    texUV_ = SDL_CreateGPUTexture(device, &info);
+
+    info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    info.usage =
+        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    info.width = width;
+    info.height = height;
+    rgbaTex_ = SDL_CreateGPUTexture(device, &info);
+
+    // Y plane + UV plane (w * h + w * h/2).
+    const size_t needed =
+        static_cast<size_t>(width) * height +
+        static_cast<size_t>(width) * (height / 2);
+
+    SDL_GPUTransferBufferCreateInfo tbInfo = {};
+    tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tbInfo.size = static_cast<Uint32>(needed);
+    uploadBuf_ = SDL_CreateGPUTransferBuffer(device, &tbInfo);
+    uploadBufSize_ = needed;
+
+    if (!texY_ || !texUV_ || !rgbaTex_ || !uploadBuf_) {
+        std::cerr << "[" << label << "] Failed to create GPU resources: "
+                  << SDL_GetError() << std::endl;
     }
-    if (fboTex) {
-        glDeleteTextures(1, &fboTex);
-        fboTex = 0;
+
+    displayBinding_.texture = rgbaTex_;
+    displayBinding_.sampler = gpuShared().sampler;
+
+    frameWidth = width;
+    frameHeight = height;
+}
+
+void Camera::destroyGpuResources() {
+    SDL_GPUDevice* device = gpuShared().device;
+    if (!device) return;
+
+    if (uploadBuf_) {
+        SDL_ReleaseGPUTransferBuffer(device, uploadBuf_);
+        uploadBuf_ = nullptr;
+        uploadBufSize_ = 0;
     }
-    if (fbo) {
-        glDeleteFramebuffers(1, &fbo);
-        fbo = 0;
+    if (texY_)   { SDL_ReleaseGPUTexture(device, texY_);   texY_ = nullptr; }
+    if (texUV_)  { SDL_ReleaseGPUTexture(device, texUV_);  texUV_ = nullptr; }
+    if (rgbaTex_) {
+        SDL_ReleaseGPUTexture(device, rgbaTex_);
+        rgbaTex_ = nullptr;
     }
+    displayBinding_ = {};
+}
+
+void Camera::prepare(SDL_GPUCommandBuffer* cmd) {
+    drainScreenshotWrites(false);
+    syncStream();
+
+    if (!stream) return;
+
+    FrameData frame;
+    if (!stream->poll_frame(frame)) {
+        return;
+    }
+
+    if (frame.width <= 0 || frame.height <= 0) {
+        return;
+    }
+
+    ensureTargets(frame.width, frame.height);
+
+    if (!uploadBuf_ || !rgbaTex_) {
+        return;
+    }
+
+    SDL_GPUDevice* device = gpuShared().device;
+
+    // --- Upload NV12 planes ---
+    const size_t ySize = static_cast<size_t>(frame.width) * frame.height;
+    const size_t uvSize =
+        static_cast<size_t>(frame.width) * (frame.height / 2);
+
+    uint8_t* mapped = static_cast<uint8_t*>(
+        SDL_MapGPUTransferBuffer(device, uploadBuf_, true));
+
+    if (!mapped) {
+        std::cerr << "[" << label << "] Failed to map transfer buffer: "
+                  << SDL_GetError() << std::endl;
+        return;
+    }
+
+    std::memcpy(mapped, frame.y_plane.data(), ySize);
+    std::memcpy(mapped + ySize, frame.uv_plane.data(), uvSize);
+    SDL_UnmapGPUTransferBuffer(device, uploadBuf_);
+
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureTransferInfo src = {};
+    SDL_GPUTextureRegion dst = {};
+    dst.w = frame.width;
+    dst.h = frame.height;
+    dst.d = 1;
+
+    src.transfer_buffer = uploadBuf_;
+    src.offset = 0;
+    dst.texture = texY_;
+    SDL_UploadToGPUTexture(copyPass, &src, &dst, false);
+
+    src.offset = static_cast<Uint32>(ySize);
+    dst.texture = texUV_;
+    dst.w = frame.width / 2;
+    dst.h = frame.height / 2;
+    SDL_UploadToGPUTexture(copyPass, &src, &dst, false);
+
+    SDL_EndGPUCopyPass(copyPass);
+
+    // --- NV12 -> RGBA conversion pass ---
+    SDL_GPUColorTargetInfo target = {};
+    target.texture = rgbaTex_;
+    target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+
+    SDL_BindGPUGraphicsPipeline(pass, gpuShared().nv12Pipeline);
+
+    SDL_GPUTextureSamplerBinding bindings[2] = {};
+    bindings[0].texture = texY_;
+    bindings[0].sampler = gpuShared().sampler;
+    bindings[1].texture = texUV_;
+    bindings[1].sampler = gpuShared().sampler;
+    SDL_BindGPUFragmentSamplers(pass, 0, bindings, 2);
+
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    SDL_EndGPURenderPass(pass);
+
+    lastFrameTime = std::chrono::steady_clock::now();
+    hasReceivedFrame = true;
+
+    if (take_screenshot) {
+        take_screenshot = false;
+        if (!saveScreenshot()) {
+            std::cerr << "Failed to save screenshot" << std::endl;
+        }
+    }
+}
+
+
+bool Camera::readbackRgba(std::vector<uint8_t>& outPixels) {
+    SDL_GPUDevice* device = gpuShared().device;
+
+    const size_t byteCount =
+        static_cast<size_t>(frameWidth) * frameHeight * 4;
+
+    SDL_GPUTransferBufferCreateInfo tbInfo = {};
+    tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tbInfo.size = static_cast<Uint32>(byteCount);
+
+    SDL_GPUTransferBuffer* downloadBuf =
+        SDL_CreateGPUTransferBuffer(device, &tbInfo);
+
+    if (!downloadBuf) {
+        return false;
+    }
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device);
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureRegion region = {};
+    region.texture = rgbaTex_;
+    region.w = frameWidth;
+    region.h = frameHeight;
+    region.d = 1;
+
+    SDL_GPUTextureTransferInfo dst = {};
+    dst.transfer_buffer = downloadBuf;
+
+    SDL_DownloadFromGPUTexture(copyPass, &region, &dst);
+    SDL_EndGPUCopyPass(copyPass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+
+    if (!fence) {
+        SDL_ReleaseGPUTransferBuffer(device, downloadBuf);
+        return false;
+    }
+
+    SDL_WaitForGPUFences(device, true, &fence, 1);
+    SDL_ReleaseGPUFence(device, fence);
+
+    void* mapped = SDL_MapGPUTransferBuffer(device, downloadBuf, false);
+
+    if (!mapped) {
+        SDL_ReleaseGPUTransferBuffer(device, downloadBuf);
+        return false;
+    }
+
+    outPixels.resize(byteCount);
+    std::memcpy(outPixels.data(), mapped, byteCount);
+
+    SDL_UnmapGPUTransferBuffer(device, downloadBuf);
+    SDL_ReleaseGPUTransferBuffer(device, downloadBuf);
+    return true;
 }

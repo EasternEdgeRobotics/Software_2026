@@ -6,7 +6,6 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
-find_package(OpenGL REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(CURL REQUIRED)
 
@@ -28,7 +27,7 @@ pkg_check_modules(
   libtiff-4
 )
 
-set(BLUESTAR_CAMERA_BACKEND"webrtcbin"
+set(BLUESTAR_CAMERA_BACKEND "webrtcbin"
   CACHE STRING "Camera backend: whepclientsrc or webrtcbin"
 )
 
@@ -89,7 +88,6 @@ else()
 endif()
 
 add_subdirectory(include/json)
-add_subdirectory(include/glad)
 
 set(
   IMGUI_SOURCES
@@ -97,28 +95,66 @@ set(
   include/imgui/imgui_draw.cpp
   include/imgui/imgui_widgets.cpp
   include/imgui/imgui_tables.cpp
-  include/imgui/imgui_demo.cpp
   include/imgui/backends/imgui_impl_sdl3.cpp
-  include/imgui/backends/imgui_impl_opengl3.cpp
+  include/imgui/backends/imgui_impl_sdlgpu3.cpp
 )
+
+find_program(GLSLC glslc REQUIRED)
+
+set(SHADER_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+file(MAKE_DIRECTORY ${SHADER_OUT_DIR})
+
+function(compile_shader STAGE SRC OUT_HEADER VAR_NAME)
+  set(SPV ${SHADER_OUT_DIR}/${VAR_NAME}.spv)
+
+  add_custom_command(
+    OUTPUT ${SPV}
+    COMMAND ${GLSLC} -fshader-stage=${STAGE} ${SRC} -o ${SPV}
+    DEPENDS ${SRC}
+    COMMENT "Compiling ${SRC} to SPIR-V"
+  )
+
+  add_custom_command(
+    OUTPUT ${SHADER_OUT_DIR}/${OUT_HEADER}
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${SPV}
+      -DOUTPUT=${SHADER_OUT_DIR}/${OUT_HEADER}
+      -DVAR_NAME=${VAR_NAME}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+    DEPENDS ${SPV}
+    COMMENT "Embedding ${SPV}"
+  )
+
+  list(APPEND SHADER_HEADERS ${SHADER_OUT_DIR}/${OUT_HEADER})
+  set(SHADER_HEADERS ${SHADER_HEADERS} PARENT_SCOPE)
+endfunction()
+
+compile_shader(vertex   ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.vert
+               nv12_vert_spv.h nv12_vert_spv)
+compile_shader(fragment ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.frag
+               nv12_frag_spv.h nv12_frag_spv)
+
+add_custom_target(shaders DEPENDS ${SHADER_HEADERS})
 
 add_executable(
   bluestar_officer_frontend
   src/main.cpp
   src/Camera.cpp
+  src/GpuShared.cpp
   ${CAMERA_BACKEND_SOURCES}
   ${IMGUI_SOURCES}
 )
 
+add_dependencies(bluestar_officer_frontend shaders)
+
 target_include_directories(
   bluestar_officer_frontend
   PRIVATE
-    ${OPENGL_INCLUDE_DIRS}
     include/imgui
     include/imgui/backends
     include/bluestar_officer_frontend
     include/stb
-    include/glad/include
+    ${CMAKE_CURRENT_BINARY_DIR}/shaders
 )
 
 target_compile_definitions(
@@ -138,9 +174,7 @@ target_compile_options(
 target_link_libraries(
   bluestar_officer_frontend
   PRIVATE
-    ${OPENGL_LIBRARIES}
     ${BLUESTAR_SDL3_TARGET}
-    glad
     nlohmann_json::nlohmann_json
     PkgConfig::GST
     PkgConfig::TIFF
@@ -154,8 +188,6 @@ set_target_properties(
     CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO
 )
-
-target_compile_options(glad PRIVATE -Wno-pedantic)
 
 install(
   TARGETS bluestar_officer_frontend
