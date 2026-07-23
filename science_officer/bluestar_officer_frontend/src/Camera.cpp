@@ -798,18 +798,17 @@ void Camera::render(const ImVec2& size) {
                          .count();
 
     if (rgbaTex_ != nullptr && elapsedMs <= 3000) {
-        // SDL_GPU textures are top-down; no baseline flip needed.
         float u0 = flip_frame_horizontally ? 1.0f : 0.0f;
         float u1 = flip_frame_horizontally ? 0.0f : 1.0f;
-        float v0 = flip_frame_vertically ? 1.0f : 0.0f;
-        float v1 = flip_frame_vertically ? 0.0f : 1.0f;
+        float v0 = flip_frame_vertically ? 0.0f : 1.0f;
+        float v1 = flip_frame_vertically ? 1.0f : 0.0f;
 
         ImGui::Image(
             (ImTextureID)(intptr_t)rgbaTex_,
             size,
             ImVec2(u0, v0),
             ImVec2(u1, v1));
-            
+
         drawScreenshotCropOverlay(
             ImGui::GetItemRectMin(),
             ImGui::GetItemRectMax());
