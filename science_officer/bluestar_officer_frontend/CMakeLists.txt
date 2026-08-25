@@ -251,6 +251,20 @@ set_target_properties(
     CXX_EXTENSIONS NO
 )
 
+# Windows looks for DLLs next to the .exe, so copy the ones CMake knows about
+# (SDL3, plus any other imported shared targets). GStreamer is found through
+# pkg-config rather than as a CMake target, so its DLLs are not covered here --
+# add its bin directory to PATH instead, which its plugin loader needs anyway.
+if(WIN32)
+  add_custom_command(
+    TARGET bluestar_officer_frontend POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      $<TARGET_RUNTIME_DLLS:bluestar_officer_frontend>
+      $<TARGET_FILE_DIR:bluestar_officer_frontend>
+    COMMAND_EXPAND_LISTS
+  )
+endif()
+
 install(
   TARGETS bluestar_officer_frontend
   RUNTIME DESTINATION bin
