@@ -1338,5 +1338,11 @@ bool Camera::readbackRgba(std::vector<uint8_t>& outPixels) {
 
     SDL_UnmapGPUTransferBuffer(device, downloadBuf);
     SDL_ReleaseGPUTransferBuffer(device, downloadBuf);
+
+    // The NV12 conversion pass leaves rgbaTex_ bottom-up -- Camera::render
+    // compensates for that with inverted V texcoords, so do the equivalent
+    // here to hand callers conventional top-down rows.
+    flipBufferVertically(outPixels, frameWidth, frameHeight, 4);
+
     return true;
 }
