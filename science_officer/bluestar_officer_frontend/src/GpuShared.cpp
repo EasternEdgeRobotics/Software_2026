@@ -3,6 +3,20 @@
 #include "nv12_vert_spv.h"
 #include "nv12_frag_spv.h"
 
+#if defined(BLUESTAR_HAVE_DXIL)
+#include "nv12_vert_dxil.h"
+#include "nv12_frag_dxil.h"
+#define NV12_VERT_DXIL     nv12_vert_dxil
+#define NV12_VERT_DXIL_LEN nv12_vert_dxil_len
+#define NV12_FRAG_DXIL     nv12_frag_dxil
+#define NV12_FRAG_DXIL_LEN nv12_frag_dxil_len
+#else
+#define NV12_VERT_DXIL     nullptr
+#define NV12_VERT_DXIL_LEN 0
+#define NV12_FRAG_DXIL     nullptr
+#define NV12_FRAG_DXIL_LEN 0
+#endif
+
 #include <cstring>
 #include <iostream>
 
@@ -60,6 +74,8 @@ SDL_GPUShader* makeShader(
     SDL_GPUShaderStage stage,
     const uint8_t* spirv,
     size_t spirvLen,
+    const unsigned char* dxil,
+    size_t dxilLen,
     const char* msl,
     const char* mslEntry,
     uint32_t numSamplers)
@@ -75,13 +91,20 @@ SDL_GPUShader* makeShader(
         info.code = spirv;
         info.code_size = spirvLen;
         info.entrypoint = "main";
+    } else if ((formats & SDL_GPU_SHADERFORMAT_DXIL) && dxil) {
+        info.format = SDL_GPU_SHADERFORMAT_DXIL;
+        info.code = dxil;
+        info.code_size = dxilLen;
+        info.entrypoint = "main";
     } else if (formats & SDL_GPU_SHADERFORMAT_MSL) {
         info.format = SDL_GPU_SHADERFORMAT_MSL;
         info.code = reinterpret_cast<const Uint8*>(msl);
         info.code_size = std::strlen(msl);
         info.entrypoint = mslEntry;
     } else {
-        std::cerr << "No supported GPU shader format (need SPIRV or MSL)"
+        std::cerr << "No supported GPU shader format (need SPIRV, DXIL, or MSL)."
+                  << " Device reports formats: " << formats
+                  << ". If this is Windows, rebuild with -DBLUESTAR_ENABLE_DXIL=ON."
                   << std::endl;
         return nullptr;
     }
@@ -110,6 +133,8 @@ bool initGpuShared(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_VERTEX,
         nv12_vert_spv,
         nv12_vert_spv_len,
+        NV12_VERT_DXIL,
+        NV12_VERT_DXIL_LEN,
         kVertMsl,
         "vertex_main",
         0);
@@ -119,6 +144,8 @@ bool initGpuShared(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         nv12_frag_spv,
         nv12_frag_spv_len,
+        NV12_FRAG_DXIL,
+        NV12_FRAG_DXIL_LEN,
         kFragMsl,
         "fragment_main",
         2);

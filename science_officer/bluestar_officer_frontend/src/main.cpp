@@ -349,9 +349,27 @@ int main() {
         return -1;
     }
 
+    SDL_GPUShaderFormat shaderFormats =
+        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL;
+
+#if defined(BLUESTAR_HAVE_DXIL)
+    // Only advertise DXIL when the DXIL blobs were actually built, otherwise
+    // SDL could pick the D3D12 backend and then fail to create shaders.
+    shaderFormats |= SDL_GPU_SHADERFORMAT_DXIL;
+#endif
+
+    // The D3D12 debug layer needs the "Graphics Tools" optional Windows
+    // feature installed; asking for it without that present fails device
+    // creation outright.
+#if defined(NDEBUG)
+    const bool gpuDebugMode = false;
+#else
+    const bool gpuDebugMode = true;
+#endif
+
     SDL_GPUDevice* gpuDevice = SDL_CreateGPUDevice(
-        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL,
-        true, // debug mode
+        shaderFormats,
+        gpuDebugMode,
         nullptr);
 
     if (!gpuDevice) {

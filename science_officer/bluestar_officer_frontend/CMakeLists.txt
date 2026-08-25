@@ -99,7 +99,35 @@ set(
   include/imgui/backends/imgui_impl_sdlgpu3.cpp
 )
 
-find_program(GLSLC glslc REQUIRED)
+find_program(GLSLC glslc)
+
+if(NOT GLSLC)
+  message(FATAL_ERROR
+    "glslc not found. It ships with the Vulkan SDK (https://vulkan.lunarg.com), "
+    "or as the 'shaderc' package on Linux and 'shaderc' via Homebrew on macOS."
+  )
+endif()
+
+# SDL_GPU's D3D12 backend consumes DXIL, not SPIR-V, so Windows needs a second
+# copy of the NV12 shaders. Off by default elsewhere; the Vulkan and Metal
+# backends are unaffected either way.
+option(BLUESTAR_ENABLE_DXIL
+  "Compile HLSL shaders to DXIL for the SDL_GPU D3D12 backend"
+  ${WIN32}
+)
+
+if(BLUESTAR_ENABLE_DXIL)
+  find_program(DXC dxc)
+
+  if(NOT DXC)
+    message(FATAL_ERROR
+      "dxc not found, but BLUESTAR_ENABLE_DXIL is ON. dxc.exe ships with the "
+      "Vulkan SDK and with the Windows SDK. Configure with "
+      "-DBLUESTAR_ENABLE_DXIL=OFF to build without D3D12 support (the app will "
+      "then require a working Vulkan driver on Windows)."
+    )
+  endif()
+endif()
 
 set(SHADER_OUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/shaders)
 file(MAKE_DIRECTORY ${SHADER_OUT_DIR})
@@ -134,6 +162,39 @@ compile_shader(vertex   ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.vert
 compile_shader(fragment ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.frag
                nv12_frag_spv.h nv12_frag_spv)
 
+# HLSL -> DXIL, embedded the same way as the SPIR-V blobs above.
+function(compile_hlsl PROFILE SRC OUT_HEADER VAR_NAME)
+  set(DXIL ${SHADER_OUT_DIR}/${VAR_NAME}.dxil)
+
+  add_custom_command(
+    OUTPUT ${DXIL}
+    COMMAND ${DXC} -T ${PROFILE} -E main -Fo ${DXIL} ${SRC}
+    DEPENDS ${SRC}
+    COMMENT "Compiling ${SRC} to DXIL"
+  )
+
+  add_custom_command(
+    OUTPUT ${SHADER_OUT_DIR}/${OUT_HEADER}
+    COMMAND ${CMAKE_COMMAND}
+      -DINPUT=${DXIL}
+      -DOUTPUT=${SHADER_OUT_DIR}/${OUT_HEADER}
+      -DVAR_NAME=${VAR_NAME}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake
+    DEPENDS ${DXIL}
+    COMMENT "Embedding ${DXIL}"
+  )
+
+  list(APPEND SHADER_HEADERS ${SHADER_OUT_DIR}/${OUT_HEADER})
+  set(SHADER_HEADERS ${SHADER_HEADERS} PARENT_SCOPE)
+endfunction()
+
+if(BLUESTAR_ENABLE_DXIL)
+  compile_hlsl(vs_6_0 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.vert.hlsl
+               nv12_vert_dxil.h nv12_vert_dxil)
+  compile_hlsl(ps_6_0 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/nv12.frag.hlsl
+               nv12_frag_dxil.h nv12_frag_dxil)
+endif()
+
 add_custom_target(shaders DEPENDS ${SHADER_HEADERS})
 
 add_executable(
@@ -162,6 +223,7 @@ target_compile_definitions(
   PRIVATE
     ${CAMERA_BACKEND_DEFINES}
     GST_USE_UNSTABLE_API
+    $<$<BOOL:${BLUESTAR_ENABLE_DXIL}>:BLUESTAR_HAVE_DXIL=1>
 )
 
 target_compile_options(
