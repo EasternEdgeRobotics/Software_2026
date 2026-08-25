@@ -321,7 +321,13 @@ std::string photogrammetryScript(const BlueStarConfig& config) {
     return "";
 }
 
-int main() {
+// On Windows, SDL_main.h redefines main() to SDL_main and SDL supplies the
+// real WinMain, which calls SDL_main(int, char**). The signature has to match
+// exactly or the link fails; the arguments are unused for now.
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
+
     SDL_SetAppMetadata(
         "Eastern Edge BlueStar Science Officer GUI",
         "1.0",
