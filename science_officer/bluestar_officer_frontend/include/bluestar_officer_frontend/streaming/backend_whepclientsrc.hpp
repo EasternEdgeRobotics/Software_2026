@@ -16,6 +16,9 @@ public:
     void stop() override;
     bool poll_frame(FrameData& out) override;
     bool failed() const override;
+    bool connected() const override;
+    std::string codec_summary() const override;
+    void request_keyframe() override;
 
     void on_pad_added(GstPad* pad);
 
@@ -26,6 +29,7 @@ private:
 
     std::atomic<bool> stopping_{false};
     std::atomic<bool> failed_{false};
+    std::atomic<bool> connected_{false};
 
     bool video_linked_ = false;
     bool audio_linked_ = false;

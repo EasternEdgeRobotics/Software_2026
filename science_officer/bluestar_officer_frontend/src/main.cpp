@@ -132,6 +132,50 @@ void normalizeScreenshotCrop(
     }
 }
 
+std::string trimWhitespace(const std::string& value) {
+    const size_t first = value.find_first_not_of(" \t\r\n");
+
+    if (first == std::string::npos) {
+        return {};
+    }
+
+    const size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+// True when the text boxes hold exactly what the camera has been told to dial.
+bool endpointEquals(
+    const Camera& camera,
+    const char* url,
+    const char* videoCaps,
+    const char* audioCaps)
+{
+    return camera.endpointUrl() == trimWhitespace(url) &&
+           camera.endpointVideoCaps() == trimWhitespace(videoCaps) &&
+           camera.endpointAudioCaps() == trimWhitespace(audioCaps);
+}
+
+ImVec4 statusColor(Camera::Status status) {
+    switch (status) {
+        case Camera::Status::Live:
+            return ImVec4(0.40f, 0.85f, 0.45f, 1.0f);
+
+        case Camera::Status::Connecting:
+            return ImVec4(0.55f, 0.75f, 1.00f, 1.0f);
+
+        case Camera::Status::Reconnecting:
+            return ImVec4(1.00f, 0.60f, 0.35f, 1.0f);
+
+        case Camera::Status::InvalidUrl:
+            return ImVec4(1.00f, 0.40f, 0.40f, 1.0f);
+
+        case Camera::Status::Idle:
+            break;
+    }
+
+    return ImVec4(0.70f, 0.70f, 0.70f, 1.0f);
+}
+
 std::string makeLocalTimestampForPath() {
     const auto now = std::chrono::system_clock::now();
     const std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
@@ -458,6 +502,8 @@ int main(int argc, char** argv) {
     Camera cam2(bluestar_config.cam2ip, bluestar_config.cam2_video_caps, bluestar_config.cam2_audio_caps, noSignal, 2);
     Camera cam3(bluestar_config.cam3ip, bluestar_config.cam3_video_caps, bluestar_config.cam3_audio_caps, noSignal, 3);
     Camera cam4(bluestar_config.cam4ip, bluestar_config.cam4_video_caps, bluestar_config.cam4_audio_caps, noSignal, 4);
+
+    Camera* cameras[] = {&cam1, &cam2, &cam3, &cam4};
 
     const std::string captureSessionId = makeLocalTimestampForPath();
 
@@ -957,17 +1003,27 @@ int main(int argc, char** argv) {
 
 
                     #if defined(BLUESTAR_CAMERA_BACKEND_WEBRTCBIN)
-                        constexpr int cameraColumnCount = 4;
+                        constexpr int cameraColumnCount = 5;
+                        constexpr int statusColumnIndex = 4;
                     #else
-                        constexpr int cameraColumnCount = 2;
+                        constexpr int cameraColumnCount = 3;
+                        constexpr int statusColumnIndex = 2;
                     #endif
 
                     ImGui::Text("URLs must include all elements. (ie http://192.168.137.200:8889/cam/whep)");
 
                     #if defined(BLUESTAR_CAMERA_BACKEND_WEBRTCBIN)
-                        ImGui::Text("Video and audio caps can be left blank if they match defaults. (H264 w/ no audio)");
+                        ImGui::Text("Video and audio caps can be left blank for the defaults. (H264 video; Opus/PCMU/PCMA audio, received and discarded)");
+                        ImGui::Text("Set audio caps to \"none\" to offer no audio at all, which suits cameras that do not send any.");
                     #endif
-                    
+
+                    // Nothing is dialled while a field still has focus -- a
+                    // half-typed URL would otherwise kick off a connection
+                    // attempt on every keystroke.
+                    ImGui::TextDisabled(
+                        "Changes are applied when you click out of a field "
+                        "(or press Enter).");
+
                     ImGui::TextWrapped(
                         "Config file: %s",
                         configPath.string().c_str());
@@ -1010,6 +1066,11 @@ int main(int argc, char** argv) {
                                 ImGuiTableColumnFlags_WidthStretch);
                         #endif
 
+                        ImGui::TableSetupColumn(
+                            "Status",
+                            ImGuiTableColumnFlags_WidthFixed,
+                            200.0f);
+
                         ImGui::TableHeadersRow();
 
                         char* cameraUrls[] = {
@@ -1019,8 +1080,27 @@ int main(int argc, char** argv) {
                             bluestar_config.cam4ip,
                         };
 
+                        char* cameravcap[] = {
+                            bluestar_config.cam1_video_caps,
+                            bluestar_config.cam2_video_caps,
+                            bluestar_config.cam3_video_caps,
+                            bluestar_config.cam4_video_caps,
+                        };
+
+                        char* cameraacap[] = {
+                            bluestar_config.cam1_audio_caps,
+                            bluestar_config.cam2_audio_caps,
+                            bluestar_config.cam3_audio_caps,
+                            bluestar_config.cam4_audio_caps,
+                        };
+
                         for (size_t cam = 0; cam < 4; ++cam) {
                             ImGui::TableNextRow();
+
+                            // Set once a field is left after being edited
+                            // (ImGui counts Enter as leaving it), which is the
+                            // only point at which a camera is redialled.
+                            bool endpointCommitted = false;
 
                             ImGui::TableSetColumnIndex(0);
                             ImGui::Text("Camera %zu", cam + 1);
@@ -1031,28 +1111,16 @@ int main(int argc, char** argv) {
                                 (std::string("##camera_url_") + std::to_string(cam)).c_str(),
                                 cameraUrls[cam],
                                 512);
+                            endpointCommitted |= ImGui::IsItemDeactivatedAfterEdit();
 
                             #if defined(BLUESTAR_CAMERA_BACKEND_WEBRTCBIN)
-                                char* cameravcap[] = {
-                                    bluestar_config.cam1_video_caps,
-                                    bluestar_config.cam2_video_caps,
-                                    bluestar_config.cam3_video_caps,
-                                    bluestar_config.cam4_video_caps,
-                                };
-
-                                char* cameraacap[] = {
-                                    bluestar_config.cam1_audio_caps,
-                                    bluestar_config.cam2_audio_caps,
-                                    bluestar_config.cam3_audio_caps,
-                                    bluestar_config.cam4_audio_caps,
-                                };
-
                                 ImGui::TableSetColumnIndex(2);
                                 ImGui::SetNextItemWidth(-FLT_MIN);
                                 ImGui::InputText(
                                     (std::string("##camera_video_caps_") + std::to_string(cam)).c_str(),
                                     cameravcap[cam],
                                     1024);
+                                endpointCommitted |= ImGui::IsItemDeactivatedAfterEdit();
 
                                 ImGui::TableSetColumnIndex(3);
                                 ImGui::SetNextItemWidth(-FLT_MIN);
@@ -1060,7 +1128,38 @@ int main(int argc, char** argv) {
                                     (std::string("##camera_audio_caps_") + std::to_string(cam)).c_str(),
                                     cameraacap[cam],
                                     1024);
+                                endpointCommitted |= ImGui::IsItemDeactivatedAfterEdit();
                             #endif
+
+                            if (endpointCommitted) {
+                                cameras[cam]->setEndpoint(
+                                    cameraUrls[cam],
+                                    cameravcap[cam],
+                                    cameraacap[cam]);
+                            }
+
+                            ImGui::TableSetColumnIndex(statusColumnIndex);
+
+                            // An edit that has not been committed yet is worth
+                            // calling out, otherwise "Live" next to a URL the
+                            // user just retyped reads as a lie.
+                            const bool pending =
+                                !endpointEquals(
+                                    *cameras[cam],
+                                    cameraUrls[cam],
+                                    cameravcap[cam],
+                                    cameraacap[cam]);
+
+                            if (pending) {
+                                ImGui::TextColored(
+                                    ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
+                                    "Not applied yet");
+                            } else {
+                                ImGui::TextColored(
+                                    statusColor(cameras[cam]->status()),
+                                    "%s",
+                                    cameras[cam]->statusText().c_str());
+                            }
                         }
 
                         ImGui::EndTable();

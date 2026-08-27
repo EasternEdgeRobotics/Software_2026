@@ -16,11 +16,20 @@ class CameraStream;
 
 class Camera {
 public:
+    // Where the stream currently stands, for the config UI and the logs.
+    enum class Status {
+        Idle,        // no URL configured
+        InvalidUrl,  // a URL is set, but it is not one we can dial
+        Connecting,  // session started, no frame yet
+        Live,        // frames arriving
+        Reconnecting // waiting out the backoff before the next attempt
+    };
+
     Camera(
-        char (&urlRef)[512], 
-        char (&videoCapsRef)[1024],
-        char (&audioCapsRef)[1024],
-        ImTextureID fallback, 
+        std::string url,
+        std::string videoCaps,
+        std::string audioCaps,
+        ImTextureID fallback,
         int cameraNumber);
     ~Camera();
 
@@ -29,6 +38,20 @@ public:
     void start();
     void stop();
     void render(const ImVec2& size);
+
+    // Applies a new endpoint. Connecting is deferred to the next frame, so the
+    // caller decides *when* a URL is worth dialling (the config UI only commits
+    // once the user leaves the text box).
+    void setEndpoint(
+        const std::string& url,
+        const std::string& videoCaps,
+        const std::string& audioCaps);
+
+    Status status() const { return status_; }
+    std::string statusText() const;
+    const std::string& endpointUrl() const { return desiredUrl; }
+    const std::string& endpointVideoCaps() const { return desiredVideoCaps; }
+    const std::string& endpointAudioCaps() const { return desiredAudioCaps; }
 
     void flip_vertically();
     void flip_horizontally();
@@ -45,6 +68,8 @@ public:
 
 private:
     void syncStream();
+    void releaseStream();
+    void drainTeardowns(bool wait);
     bool saveScreenshot();
     void drainScreenshotWrites(bool wait);
     void drawScreenshotCropOverlay(const ImVec2& imageMin, const ImVec2& imageMax) const;
@@ -58,18 +83,28 @@ private:
     SDL_GPUTransferBuffer* uploadBuf_ = nullptr;
     size_t uploadBufSize_ = 0;
 
-    char (&urlPtr)[512];
-    char (&videoCapsPtr)[1024];
-    char (&audioCapsPtr)[1024];
     ImTextureID fallback;
     int cameraNumber = 0;
     std::string label;
 
     std::unique_ptr<CameraStream> stream;
-    std::string activeUrl;
-    std::string activeVideoCaps;
-    std::string activeAudioCaps;
+
+    // What the user asked for...
+    std::string desiredUrl;
+    std::string desiredVideoCaps;
+    std::string desiredAudioCaps;
+    bool desiredUrlValid = false;
+
+    // ...and what the current connection attempt (or retry series) is for.
+    std::string appliedUrl;
+    std::string appliedVideoCaps;
+    std::string appliedAudioCaps;
+
     bool running = false;
+    Status status_ = Status::Idle;
+
+    // Codecs the live session negotiated, for the log line and the config UI.
+    std::string activeCodec;
 
     bool flip_frame_vertically = false;
     bool flip_frame_horizontally = false;
@@ -90,9 +125,15 @@ private:
     float screenshotCropBottom = 0.0f;
 
     bool hasReceivedFrame = false;
+    int reconnectAttempts = 0;
     std::chrono::steady_clock::time_point lastFrameTime;
     std::chrono::steady_clock::time_point streamStartTime;
-    std::chrono::steady_clock::time_point lastReconnectAttempt;
+    std::chrono::steady_clock::time_point nextConnectAttempt;
+    std::chrono::steady_clock::time_point lastKeyframeRequest;
+
+    // Tearing a dead pipeline down can block (state changes, the WHEP DELETE),
+    // so it happens off the render thread.
+    std::vector<std::future<void>> streamTeardowns;
     std::vector<std::future<bool>> screenshotWrites;
 };
 

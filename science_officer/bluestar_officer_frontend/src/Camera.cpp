@@ -31,9 +31,78 @@ namespace {
 #define EXIFTAG_LENSMODEL 0xA434
 #endif
 
+// How long a fresh session gets to deliver its first frame, and how long a
+// running one may stall before the session is considered dead.
 constexpr auto kInitialFrameTimeout = std::chrono::seconds(8);
 constexpr auto kFrameTimeout = std::chrono::seconds(3);
-constexpr auto kReconnectCooldown = std::chrono::seconds(2);
+
+// Once the transport is up, a missing first frame means we are waiting on the
+// sender's next keyframe, not on a broken link. A source with a long GOP can
+// take several seconds, and reconnecting restarts that wait rather than
+// shortening it, so the session gets considerably longer before being dropped.
+constexpr auto kConnectedFirstFrameTimeout = std::chrono::seconds(25);
+
+// A short stall is usually lost packets, not a dead link. Ask the sender for a
+// keyframe first; only escalate to a full reconnect if that does not help.
+constexpr auto kKeyframeStallTimeout = std::chrono::milliseconds(900);
+constexpr auto kKeyframeRequestInterval = std::chrono::milliseconds(750);
+
+// A negotiated session that has not produced a frame yet is usually waiting for
+// the sender's next IDR; ask for one instead of sitting through the wait.
+constexpr auto kFirstFrameKeyframeDelay = std::chrono::milliseconds(1500);
+
+// Reconnect backoff. A camera that is switched off should not be dialled four
+// times a second for the rest of the dive.
+constexpr auto kReconnectBackoffMin = std::chrono::milliseconds(1000);
+constexpr auto kReconnectBackoffMax = std::chrono::seconds(15);
+
+// How long the last decoded frame stays on screen before the no-signal image
+// takes over.
+constexpr auto kStaleFrameTimeout = std::chrono::milliseconds(3000);
+
+std::string trimWhitespace(const std::string& value) {
+    const size_t first = value.find_first_not_of(" \t\r\n");
+
+    if (first == std::string::npos) {
+        return {};
+    }
+
+    const size_t last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+// The WHEP backends speak HTTP; anything else is a typo, and dialling it just
+// produces a stream of curl errors. Catching it here lets the UI say so.
+bool isSupportedStreamUrl(const std::string& url) {
+    static constexpr const char* kSchemes[] = {"http://", "https://"};
+
+    for (const char* scheme : kSchemes) {
+        const size_t schemeLen = std::strlen(scheme);
+
+        if (url.size() <= schemeLen || url.compare(0, schemeLen, scheme) != 0) {
+            continue;
+        }
+
+        const std::string rest = url.substr(schemeLen);
+        const size_t hostEnd = rest.find_first_of("/?#");
+        const std::string host = rest.substr(0, hostEnd);
+
+        return !host.empty() &&
+               host.find_first_of(" \t") == std::string::npos;
+    }
+
+    return false;
+}
+
+std::chrono::milliseconds reconnectDelay(int attempts) {
+    auto delay = kReconnectBackoffMin;
+
+    for (int i = 1; i < attempts && delay < kReconnectBackoffMax; ++i) {
+        delay *= 2;
+    }
+
+    return std::min<std::chrono::milliseconds>(delay, kReconnectBackoffMax);
+}
 
 std::mutex gGstMutex;
 int gGstUsers = 0;
@@ -646,17 +715,21 @@ auto runOnGstThread(F&& fn) -> decltype(fn()) {
     return future.get();
 }
 
-Camera::Camera(char (&urlRef)[512], char (&videoCapsRef)[1024], char (&audioCapsRef)[1024], ImTextureID fallback, int cameraNumber)
-    : urlPtr(urlRef),
-      videoCapsPtr(videoCapsRef),
-      audioCapsPtr(audioCapsRef),
-      fallback(fallback),
+Camera::Camera(
+    std::string url,
+    std::string videoCaps,
+    std::string audioCaps,
+    ImTextureID fallback,
+    int cameraNumber)
+    : fallback(fallback),
       cameraNumber(cameraNumber),
       label("Camera " + std::to_string(cameraNumber)),
       lastFrameTime(std::chrono::steady_clock::now()),
       streamStartTime(std::chrono::steady_clock::now()),
-      lastReconnectAttempt(
-          std::chrono::steady_clock::now() - kReconnectCooldown) {}
+      nextConnectAttempt(std::chrono::steady_clock::now()),
+      lastKeyframeRequest(std::chrono::steady_clock::now()) {
+    setEndpoint(url, videoCaps, audioCaps);
+}
 
 Camera::~Camera() {
     stop();
@@ -665,16 +738,39 @@ Camera::~Camera() {
     destroyGpuResources();
 }
 
+void Camera::setEndpoint(
+    const std::string& url,
+    const std::string& videoCaps,
+    const std::string& audioCaps) {
+    desiredUrl = trimWhitespace(url);
+    desiredVideoCaps = trimWhitespace(videoCaps);
+    desiredAudioCaps = trimWhitespace(audioCaps);
+    desiredUrlValid = isSupportedStreamUrl(desiredUrl);
+
+    if (!desiredUrl.empty() && !desiredUrlValid) {
+        std::cerr << "[" << label << "] Ignoring unusable stream URL: "
+                  << desiredUrl
+                  << " (expected http://host:port/path or https://...)"
+                  << std::endl;
+    }
+}
+
 void Camera::start() {
     if (running) return;
 
     acquireGst();
 
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
     hasReceivedFrame = false;
+    reconnectAttempts = 0;
     lastFrameTime = now;
     streamStartTime = now;
-    lastReconnectAttempt = now - kReconnectCooldown;
+    nextConnectAttempt = now;
+    lastKeyframeRequest = now;
+
+    appliedUrl.clear();
+    appliedVideoCaps.clear();
+    appliedAudioCaps.clear();
 
     running = true;
     syncStream();
@@ -683,121 +779,229 @@ void Camera::start() {
 void Camera::stop() {
     if (!running) return;
 
-    if (stream) {
-        auto old = std::move(stream);
-        runOnGstThread([&]() {
-            old->stop();
-            return 0;
-        });
-    }
-    activeUrl.clear();
-    activeVideoCaps.clear();
-    activeAudioCaps.clear();
+    releaseStream();
+
+    // The teardowns touch GStreamer, so they have to finish before the shared
+    // GStreamer main loop is torn down under them.
+    drainTeardowns(true);
+
+    appliedUrl.clear();
+    appliedVideoCaps.clear();
+    appliedAudioCaps.clear();
+
     running = false;
     hasReceivedFrame = false;
+    status_ = Status::Idle;
+
     destroyGpuResources();
     releaseGst();
+}
+
+// Hands the stream off to a worker for shutdown. Stopping a WebRTC session can
+// block on a pipeline state change and on the WHEP DELETE, neither of which
+// belongs on the render thread.
+void Camera::releaseStream() {
+    if (!stream) {
+        return;
+    }
+
+    streamTeardowns.emplace_back(std::async(
+        std::launch::async,
+        [old = std::move(stream)]() mutable {
+            old->stop();
+            old.reset();
+        }));
+
+    hasReceivedFrame = false;
+    activeCodec.clear();
+}
+
+void Camera::drainTeardowns(bool wait) {
+    for (auto it = streamTeardowns.begin(); it != streamTeardowns.end();) {
+        const bool ready =
+            it->wait_for(std::chrono::milliseconds(0)) ==
+            std::future_status::ready;
+
+        if (!wait && !ready) {
+            ++it;
+            continue;
+        }
+
+        try {
+            it->get();
+        } catch (const std::exception& e) {
+            std::cerr << "[" << label << "] Stream teardown failed: "
+                      << e.what() << std::endl;
+        } catch (...) {
+            std::cerr << "[" << label
+                      << "] Stream teardown failed with unknown exception"
+                      << std::endl;
+        }
+
+        it = streamTeardowns.erase(it);
+    }
 }
 
 void Camera::syncStream() {
     if (!running) return;
 
-    const size_t urlLen = strnlen(urlPtr, sizeof(urlPtr));
-    const size_t videoCapsLen = strnlen(videoCapsPtr, sizeof(videoCapsPtr));
-    const size_t audioCapsLen = strnlen(audioCapsPtr, sizeof(audioCapsPtr));
+    drainTeardowns(false);
 
-    std::string desiredUrl(urlPtr, urlLen);
-    std::string desiredVideoCaps(videoCapsPtr, videoCapsLen);
-    std::string desiredAudioCaps(audioCapsPtr, audioCapsLen);
+    const auto now = std::chrono::steady_clock::now();
 
-    auto now = std::chrono::steady_clock::now();
+    // A committed endpoint change always restarts from a clean slate: drop the
+    // old session, forget the backoff, and dial immediately.
+    if (desiredUrl != appliedUrl ||
+        desiredVideoCaps != appliedVideoCaps ||
+        desiredAudioCaps != appliedAudioCaps) {
+        releaseStream();
 
-    bool streamConfigChanged =
-        desiredUrl != activeUrl ||
-        desiredVideoCaps != activeVideoCaps ||
-        desiredAudioCaps != activeAudioCaps;
-    bool shouldReconnect = false;
+        appliedUrl = desiredUrl;
+        appliedVideoCaps = desiredVideoCaps;
+        appliedAudioCaps = desiredAudioCaps;
 
-    if (!streamConfigChanged && stream && !activeUrl.empty()) {
+        reconnectAttempts = 0;
+        nextConnectAttempt = now;
+    }
+
+    if (appliedUrl.empty()) {
+        status_ = Status::Idle;
+        return;
+    }
+
+    if (!desiredUrlValid) {
+        status_ = Status::InvalidUrl;
+        return;
+    }
+
+    if (stream) {
         const bool streamFailed = stream->failed();
+
+        // A connected transport that has not produced a frame is waiting for a
+        // keyframe; an unconnected one is not coming back on its own.
+        const auto firstFrameTimeout = stream->connected()
+                                           ? kConnectedFirstFrameTimeout
+                                           : kInitialFrameTimeout;
+
         const bool frameTimedOut =
             hasReceivedFrame
                 ? (now - lastFrameTime) > kFrameTimeout
-                : (now - streamStartTime) > kInitialFrameTimeout;
+                : (now - streamStartTime) > firstFrameTimeout;
 
-        const bool reconnectCooldownElapsed =
-            (now - lastReconnectAttempt) >= kReconnectCooldown;
+        if (!streamFailed && !frameTimedOut) {
+            // Nudge the sender for a keyframe rather than throwing the session
+            // away: a brief stall is usually lost packets, and a session that
+            // has negotiated but shown nothing is usually waiting on an IDR.
+            const bool stalled =
+                hasReceivedFrame
+                    ? (now - lastFrameTime) > kKeyframeStallTimeout
+                    : (now - streamStartTime) > kFirstFrameKeyframeDelay;
 
-        shouldReconnect =
-            reconnectCooldownElapsed && (streamFailed || frameTimedOut);
+            if (stalled &&
+                (now - lastKeyframeRequest) > kKeyframeRequestInterval) {
+                lastKeyframeRequest = now;
+                stream->request_keyframe();
+            }
 
-        if (shouldReconnect) {
-            std::cerr << "[" << label << "] Reconnecting WebRTC stream: " << activeUrl
-                      << (streamFailed ? " (stream failed)" : " (frame timeout)")
-                      << std::endl;
-            lastReconnectAttempt = now;
+            status_ = hasReceivedFrame ? Status::Live : Status::Connecting;
+            return;
         }
+
+        std::cerr << "[" << label << "] Dropping WebRTC stream: " << appliedUrl
+                  << (streamFailed ? " (stream failed)" : " (frame timeout)")
+                  << std::endl;
+
+        releaseStream();
+
+        ++reconnectAttempts;
+        nextConnectAttempt = now + reconnectDelay(reconnectAttempts);
     }
 
-    if (!streamConfigChanged && !shouldReconnect) {
-         return;
-     }
- 
-    if (streamConfigChanged) {
-        hasReceivedFrame = false;
-    }
-
-
-    if (stream) {
-        auto old = std::move(stream);
-        runOnGstThread([&]() {
-            old->stop();
-            return 0;
-        });
-    }
-    activeUrl.clear();
-    activeVideoCaps.clear();
-    activeAudioCaps.clear();
-
-    if (desiredUrl.empty()) {
+    if (now < nextConnectAttempt) {
+        status_ = Status::Reconnecting;
         return;
     }
 
     auto next = createCameraStream();
 
     StreamConfig cfg;
-    cfg.url = desiredUrl;
-    cfg.video_caps = desiredVideoCaps;
-    cfg.audio_caps = desiredAudioCaps;
+    cfg.url = appliedUrl;
+    cfg.video_caps = appliedVideoCaps;
+    cfg.audio_caps = appliedAudioCaps;
     cfg.label = label;
 
-    bool ok = runOnGstThread([&]() {
+    // Start on the GStreamer thread so every element is created against the
+    // same thread-default main context. The backend keeps signalling off this
+    // call, so it returns without waiting on the network.
+    const bool ok = runOnGstThread([&]() {
         return next->start(cfg);
     });
 
     if (!ok) {
-        std::cerr << "[" << label << "] Failed to start WebRTC stream: " << desiredUrl
-                << std::endl;
+        ++reconnectAttempts;
+        nextConnectAttempt = now + reconnectDelay(reconnectAttempts);
+        status_ = Status::Reconnecting;
+
+        std::cerr << "[" << label
+                  << "] Failed to start WebRTC stream: " << appliedUrl
+                  << " (retry in "
+                  << reconnectDelay(reconnectAttempts).count() << "ms)"
+                  << std::endl;
+
+        // next->start() failed, but it may still own a partially built
+        // pipeline; tear it down off-thread like any other dead stream.
+        stream = std::move(next);
+        releaseStream();
         return;
     }
 
     stream = std::move(next);
-    activeUrl = desiredUrl;
-    activeVideoCaps = desiredVideoCaps;
-    activeAudioCaps = desiredAudioCaps;
     hasReceivedFrame = false;
     streamStartTime = now;
     lastFrameTime = now;
-    lastReconnectAttempt = now;
+    lastKeyframeRequest = now;
+    status_ = Status::Connecting;
+}
+
+std::string Camera::statusText() const {
+    switch (status_) {
+        case Status::Idle:
+            return "No URL";
+
+        case Status::InvalidUrl:
+            return "Invalid URL";
+
+        case Status::Connecting:
+            // Separating these two tells you whether to go looking at the
+            // network or at the camera's encoder.
+            return (stream && stream->connected())
+                       ? "Connected, waiting for video..."
+                       : "Connecting...";
+
+        case Status::Live:
+            return activeCodec.empty() ? "Live" : "Live (" + activeCodec + ")";
+
+        case Status::Reconnecting: {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    nextConnectAttempt - std::chrono::steady_clock::now());
+
+            const long long seconds =
+                std::max<long long>(0, (remaining.count() + 999) / 1000);
+
+            return "Retrying in " + std::to_string(seconds) + "s (attempt " +
+                   std::to_string(reconnectAttempts) + ")";
+        }
+    }
+
+    return "Unknown";
 }
 
 void Camera::render(const ImVec2& size) {
-    auto now = std::chrono::steady_clock::now();
-    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                         now - lastFrameTime)
-                         .count();
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = now - lastFrameTime;
 
-    if (rgbaTex_ != nullptr && elapsedMs <= 3000) {
+    if (rgbaTex_ != nullptr && hasReceivedFrame && elapsed <= kStaleFrameTimeout) {
         float u0 = flip_frame_horizontally ? 1.0f : 0.0f;
         float u1 = flip_frame_horizontally ? 0.0f : 1.0f;
         float v0 = flip_frame_vertically ? 0.0f : 1.0f;
@@ -1273,7 +1477,31 @@ void Camera::prepare(SDL_GPUCommandBuffer* cmd) {
     SDL_EndGPURenderPass(pass);
 
     lastFrameTime = std::chrono::steady_clock::now();
-    hasReceivedFrame = true;
+
+    // First frame of a session: the endpoint works, so the retry series that
+    // got us here is over.
+    if (!hasReceivedFrame) {
+        hasReceivedFrame = true;
+        reconnectAttempts = 0;
+
+        const auto connectMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                lastFrameTime - streamStartTime)
+                .count();
+
+        activeCodec = stream->codec_summary();
+
+        std::cout << "[" << label << "] Live: " << frame.width << "x"
+                  << frame.height;
+
+        if (!activeCodec.empty()) {
+            std::cout << " " << activeCodec;
+        }
+
+        std::cout << ", first frame in " << connectMs << "ms" << std::endl;
+    }
+
+    status_ = Status::Live;
 
     if (take_screenshot) {
         take_screenshot = false;
