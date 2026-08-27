@@ -116,6 +116,14 @@ option(BLUESTAR_ENABLE_DXIL
   ${WIN32}
 )
 
+# Runtime palette editor, toggled with F10. Starts hidden, so leaving this on
+# costs nothing at runtime; turn it off for a build you want stripped of dev
+# tooling entirely.
+option(BLUESTAR_THEME_EDITOR
+  "Include the runtime theme editor (F10)"
+  ON
+)
+
 if(BLUESTAR_ENABLE_DXIL)
   find_program(DXC dxc)
 
@@ -202,6 +210,7 @@ add_executable(
   src/main.cpp
   src/Camera.cpp
   src/GpuShared.cpp
+  src/Theme.cpp
   ${CAMERA_BACKEND_SOURCES}
   ${IMGUI_SOURCES}
 )
@@ -224,6 +233,7 @@ target_compile_definitions(
     ${CAMERA_BACKEND_DEFINES}
     GST_USE_UNSTABLE_API
     $<$<BOOL:${BLUESTAR_ENABLE_DXIL}>:BLUESTAR_HAVE_DXIL=1>
+    $<$<BOOL:${BLUESTAR_THEME_EDITOR}>:BLUESTAR_THEME_EDITOR=1>
 )
 
 target_compile_options(

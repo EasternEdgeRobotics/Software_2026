@@ -11,6 +11,7 @@
 
 #include "Config.hpp"
 #include "Camera.hpp"
+#include "Theme.hpp"
 
 #include <iostream>
 #include <cstdint>
@@ -93,6 +94,11 @@ float cam4ScreenshotCropBottom = 0.0f;
 
 bool camWebODMUploadPressedLatch = false;
 int camSectionTotalPhotos = 0;
+
+#if defined(BLUESTAR_THEME_EDITOR)
+bool showThemeEditor = false;
+bool themeEditorTogglePressedLatch = false;
+#endif
 
 const char* app_id = "EasternEdge.BlueStar.OfficerFrontend";
 
@@ -407,6 +413,7 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     ImGui::StyleColorsDark();
+    applyBlueStarTheme(); // see src/Theme.cpp to tweak
 
     ImGui_ImplSDL3_InitForSDLGPU(window);
 
@@ -668,6 +675,9 @@ int main(int argc, char** argv) {
         bool cam4ScreenshotCropButtonPressed = false;
         bool camIncrementSectionPressed = false;
         bool camWebODMUploadPressed = false;
+#if defined(BLUESTAR_THEME_EDITOR)
+        bool themeEditorTogglePressed = false;
+#endif
 
         //top menu bar
         if (ImGui::BeginMainMenuBar()) {
@@ -733,19 +743,33 @@ int main(int argc, char** argv) {
             ImGui::EndMainMenuBar();
         }
 
-        // Keyboard input handling
+        // Keyboard input handling.
+        //
+        // SDL_GetKeyboardState reads raw hardware state and knows nothing
+        // about ImGui focus, so these shortcuts have to be suppressed while a
+        // text field is capturing input -- otherwise typing a camera URL into
+        // the Config Editor fires screenshots (A/S/D/F), toggles crop overlays
+        // (1-4), increments the section (T) and launches a WebODM upload (U).
         const bool* keys = SDL_GetKeyboardState(nullptr);
 
-        if (keys[SDL_SCANCODE_A]) cam1ScreenshotButtonPressed = true;
-        if (keys[SDL_SCANCODE_S]) cam2ScreenshotButtonPressed = true;
-        if (keys[SDL_SCANCODE_D]) cam3ScreenshotButtonPressed = true;
-        if (keys[SDL_SCANCODE_F]) cam4ScreenshotButtonPressed = true;
-        if (keys[SDL_SCANCODE_1]) cam1ScreenshotCropButtonPressed = true;
-        if (keys[SDL_SCANCODE_2]) cam2ScreenshotCropButtonPressed = true;
-        if (keys[SDL_SCANCODE_3]) cam3ScreenshotCropButtonPressed = true;
-        if (keys[SDL_SCANCODE_4]) cam4ScreenshotCropButtonPressed = true;
-        if (keys[SDL_SCANCODE_T]) camIncrementSectionPressed = true;
-        if (keys[SDL_SCANCODE_U]) camWebODMUploadPressed = true;
+        if (!ImGui::GetIO().WantCaptureKeyboard) {
+            if (keys[SDL_SCANCODE_A]) cam1ScreenshotButtonPressed = true;
+            if (keys[SDL_SCANCODE_S]) cam2ScreenshotButtonPressed = true;
+            if (keys[SDL_SCANCODE_D]) cam3ScreenshotButtonPressed = true;
+            if (keys[SDL_SCANCODE_F]) cam4ScreenshotButtonPressed = true;
+            if (keys[SDL_SCANCODE_1]) cam1ScreenshotCropButtonPressed = true;
+            if (keys[SDL_SCANCODE_2]) cam2ScreenshotCropButtonPressed = true;
+            if (keys[SDL_SCANCODE_3]) cam3ScreenshotCropButtonPressed = true;
+            if (keys[SDL_SCANCODE_4]) cam4ScreenshotCropButtonPressed = true;
+            if (keys[SDL_SCANCODE_T]) camIncrementSectionPressed = true;
+            if (keys[SDL_SCANCODE_U]) camWebODMUploadPressed = true;
+        }
+
+#if defined(BLUESTAR_THEME_EDITOR)
+        // Deliberately outside the guard: F10 is never part of text entry, and
+        // the editor should stay closable while one of its own inputs has focus.
+        if (keys[SDL_SCANCODE_F10]) themeEditorTogglePressed = true;
+#endif
         
         // We only want this input to be registered once per button hit 
         // rather than toggling every frame as long as button is pressed
@@ -912,6 +936,17 @@ int main(int argc, char** argv) {
         } else {
             camWebODMUploadPressedLatch = false;
         }
+
+#if defined(BLUESTAR_THEME_EDITOR)
+        if (themeEditorTogglePressed) {
+            if (!themeEditorTogglePressedLatch) showThemeEditor = !showThemeEditor;
+            themeEditorTogglePressedLatch = true;
+        } else {
+            themeEditorTogglePressedLatch = false;
+        }
+
+        drawThemeEditor(&showThemeEditor);
+#endif
         
         // config window
         if (showConfigWindow) {
@@ -1139,21 +1174,35 @@ int main(int argc, char** argv) {
         if (showCameraWindow) {
             ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, (io.DisplaySize.y - ImGui::GetFrameHeight())));
             ImGui::SetNextWindowPos(ImVec2{0, ImGui::GetFrameHeight()});
+            // Makes sure 2x2 always fills whole window.
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
             ImGui::Begin("Camera Window", &showCameraWindow, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus);
         
-            ImVec2 windowPos = ImGui::GetWindowPos();
-            ImVec2 availPos = ImGui::GetContentRegionAvail();
+            // 2x2 grid filling the content region. Derived from the actual
+            // cursor origin and spacing rather than fixed pixel offsets, so it
+            // survives changes to padding, font size or DPI.
+            const ImVec2 origin = ImGui::GetCursorPos();
+            const ImVec2 avail  = ImGui::GetContentRegionAvail();
+            const ImVec2 gap    = ImGui::GetStyle().ItemSpacing;
 
-            ImGui::SetCursorPos(ImVec2(windowPos.x+8, windowPos.y+8));
-            cam1.render(ImVec2((availPos.x-24)/2, (availPos.y-24)/2));
-            ImGui::SetCursorPos(ImVec2((availPos.x-24)/2+16, windowPos.y+8));
-            cam2.render(ImVec2((availPos.x-24)/2, (availPos.y-24)/2));
-            ImGui::SetCursorPos(ImVec2(windowPos.x+8, (availPos.y-24)/2+35));
-            cam3.render(ImVec2((availPos.x-24)/2, (availPos.y-24)/2));
-            ImGui::SetCursorPos(ImVec2((availPos.x-24)/2+16, (availPos.y-24)/2+35));
-            cam4.render(ImVec2((availPos.x-24)/2, (availPos.y-24)/2));
+            const ImVec2 cell(
+                (avail.x - gap.x) * 0.5f,
+                (avail.y - gap.y) * 0.5f);
+
+            const float col2 = origin.x + cell.x + gap.x;
+            const float row2 = origin.y + cell.y + gap.y;
+
+            ImGui::SetCursorPos(origin);
+            cam1.render(cell);
+            ImGui::SetCursorPos(ImVec2(col2, origin.y));
+            cam2.render(cell);
+            ImGui::SetCursorPos(ImVec2(origin.x, row2));
+            cam3.render(cell);
+            ImGui::SetCursorPos(ImVec2(col2, row2));
+            cam4.render(cell);
 
             ImGui::End();
+            ImGui::PopStyleVar();
         }
 
         ImGui::Render();
