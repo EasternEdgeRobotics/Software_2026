@@ -694,6 +694,16 @@ int main(int argc, char** argv) {
         // Camera GPU work happens BEFORE ImGui's render pass.
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpuDevice);
 
+        // Wait for the swapchain here, before sampling the cameras, not after
+        // the frame has been built. This call blocks for most of a display
+        // interval (~8ms at 120Hz), and any video frame picked up before it
+        // would spend that whole time sitting in memory, already stale, waiting
+        // to be presented. Waiting first means the frames sampled below are the
+        // freshest available for the refresh they are actually going to.
+        SDL_GPUTexture* swapchainTex = nullptr;
+        SDL_WaitAndAcquireGPUSwapchainTexture(
+            cmd, window, &swapchainTex, nullptr, nullptr);
+
         cam1.prepare(cmd);
         cam2.prepare(cmd);
         cam3.prepare(cmd);
@@ -1306,10 +1316,6 @@ int main(int argc, char** argv) {
 
         ImGui::Render();
         ImDrawData* drawData = ImGui::GetDrawData();
-
-        SDL_GPUTexture* swapchainTex = nullptr;
-        SDL_WaitAndAcquireGPUSwapchainTexture(
-            cmd, window, &swapchainTex, nullptr, nullptr);
 
         if (swapchainTex) {
             ImGui_ImplSDLGPU3_PrepareDrawData(drawData, cmd);

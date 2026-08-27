@@ -222,13 +222,15 @@ const char* const kH265Decoders[] = {
     "avdec_h265", nullptr};
 
 const char* const kVp8Decoders[] = {
-    "d3d11vp8dec", "vavp8dec", "vp8dec", "avdec_vp8", nullptr};
+    "nvvp8dec", "d3d11vp8dec", "vavp8dec", "vp8dec", "avdec_vp8", nullptr};
 
 const char* const kVp9Decoders[] = {
-    "vtdec_hw", "d3d11vp9dec", "vavp9dec", "vp9dec", "avdec_vp9", nullptr};
+    "vtdec_hw", "nvvp9dec", "d3d11vp9dec", "vavp9dec", "vp9dec", "avdec_vp9",
+    nullptr};
 
 const char* const kAv1Decoders[] = {
-    "vtdec_hw", "d3d11av1dec", "vaav1dec", "dav1ddec", "av1dec", nullptr};
+    "vtdec_hw", "nvav1dec", "d3d11av1dec", "vaav1dec", "dav1ddec", "av1dec",
+    nullptr};
 
 // RTP encoding-name -> the elements needed to turn it into raw video.
 const VideoDecodeChain kVideoChains[] = {
